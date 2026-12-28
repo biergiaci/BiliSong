@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import uuid
 import wave
 import zlib
@@ -674,16 +675,30 @@ async def recognize_tracklist(
     max_segments: int = 18,
     step_seconds: float = 35.0,
     window_seconds: float = 12.0,
+    time_budget_seconds: float | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
+    started_at = time.monotonic()
     meta = await _resolve_audio(target)
     segments = _plan_segments(float(meta.get("duration") or 0), step_seconds, window_seconds, max_segments)
     entries: list[dict[str, Any]] = []
     if not segments:
-        return {"source": _source_payload(meta), "entries": entries, "failed_segments": 0, "total_segments": 0, "segment_errors": []}
+        return {
+            "source": _source_payload(meta),
+            "entries": entries,
+            "failed_segments": 0,
+            "total_segments": 0,
+            "scanned_segments": 0,
+            "hit_segments": 0,
+            "stopped_early": False,
+            "segment_errors": [],
+        }
     data_dir = Path(os.environ.get("BILISONG_DATA") or (ROOT / "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
     failed_segments = 0
+    hit_segments = 0
+    scanned_segments = 0
+    stopped_early = False
     segment_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="bilisong_audio_", dir=str(data_dir)) as td:
         work = Path(td)
@@ -692,8 +707,14 @@ async def recognize_tracklist(
             on_progress("正在下载音频并准备分段扫描…")
         await _download_audio(meta["candidates"], audio_path)
         for i, (seg_s, seg_e) in enumerate(segments):
+            if time_budget_seconds is not None and (time.monotonic() - started_at) >= time_budget_seconds:
+                stopped_early = True
+                if on_progress:
+                    on_progress(f"已达音频阶段时间预算，提前结束扫描（已扫描 {scanned_segments}/{len(segments)} 段）")
+                break
             if on_progress:
                 on_progress(f"扫描分段 [{i + 1}/{len(segments)}] {seg_s:.1f}s–{seg_e:.1f}s ...")
+            scanned_segments += 1
             wav_path = work / f"seg_{i:03d}.wav"
             dur = min(9.0, seg_e - seg_s)
             try:
@@ -707,6 +728,7 @@ async def recognize_tracklist(
                     on_progress(f"分段 [{i + 1}/{len(segments)}] 解码或指纹失败：{_short_exc(exc)}")
                 hits = []
             if hits:
+                hit_segments += 1
                 top = hits[0]
                 entries.append(
                     {
@@ -720,7 +742,7 @@ async def recognize_tracklist(
                     }
                 )
             await asyncio.sleep(0.25)
-    if segments and failed_segments >= len(segments):
+    if segments and scanned_segments > 0 and failed_segments >= scanned_segments:
         raise RuntimeError("音频扫描失败：所有分段的解码或指纹都失败（" + "；".join(segment_errors[:3]) + "）")
     merged: list[dict[str, Any]] = []
     for cur in entries:
@@ -738,5 +760,8 @@ async def recognize_tracklist(
         "entries": merged,
         "failed_segments": failed_segments,
         "total_segments": len(segments),
+        "scanned_segments": scanned_segments,
+        "hit_segments": hit_segments,
+        "stopped_early": stopped_early,
         "segment_errors": segment_errors,
     }

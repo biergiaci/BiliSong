@@ -46,10 +46,19 @@ from backend.matching import (
 from backend.netease import ncm_client
 from backend.parser import format_timestamp, parse_from_video
 from backend.qqmusic import QQMusicError, qq_client
-from backend.recognizer import extract_audio_queries, recognize_single, recognize_tracklist
+from backend.recognizer import (
+    AUDIO_COVERAGE_LONG_DURATION_SECONDS,
+    AUDIO_COVERAGE_MAX_SEGMENTS,
+    AUDIO_COVERAGE_WINDOW_SECONDS,
+    AUDIO_PHASE_TIMEOUT_SECONDS,
+    extract_audio_queries,
+    plan_audio_coverage,
+    recognize_single,
+    recognize_tracklist,
+)
 
 APP_NAME = "B站听歌收藏助手"
-APP_VERSION = "2.5.5"
+APP_VERSION = "2.5.6"
 MOBILE_KEY_FILE = DATA_DIR / "mobile_access.txt"
 MOBILE_COOKIE_NAME = "bilisong_key"
 MOBILE_HEADER_NAME = "X-BiliSong-Key"
@@ -239,7 +248,15 @@ PLATFORM_SHORT_NAMES = {
 SEARCH_TIMEOUT_SECONDS = 15.0
 # 搜索时每平台先取更大的候选池，排序过滤后再截断到需要的条数（网易云/酷狗一次可返回 20 条）。
 SEARCH_POOL_LIMIT = 20
-JOB_TIMEOUT_SECONDS = 300.0
+# 4 小时长视频自适应音频扫描（最重 full 约 166 段）实测/预算见 backend/recognizer.py：
+# 下载约 94s + 分段约 141s；音频阶段硬上限 AUDIO_PHASE_TIMEOUT_SECONDS=390s
+# 包含扫描（375s 时间预算，预留 45s 给多平台匹配）和匹配，任务总时限 480s
+# 再为后续收尾留出约 90s，避免任务被外层硬截断。
+JOB_TIMEOUT_SECONDS = 480.0
+AUDIO_MATCH_RESERVE_SECONDS = 60.0
+# 交给 mobile 扫描器的时间预算比外层 _timed 少 15s，便于在预算耗尽时提前收尾并
+# 保留已扫描出的部分结果（而不是被 wait_for 取消后整批丢失）。
+AUDIO_PHASE_SAFETY_MARGIN_SECONDS = 15.0
 
 
 def job_public_view(job: dict[str, Any]) -> dict[str, Any]:
@@ -710,10 +727,20 @@ async def build_audio_tracklist_results(
     video: dict[str, Any],
     max_segments: int,
     platforms: list[str] | None = None,
+    plan: dict[str, Any] | None = None,
+    time_budget_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
     platforms = normalize_platforms(platforms)
     platform_names = " / ".join(PLATFORM_SHORT_NAMES[p] for p in platforms)
-    total = max(1, min(18, int(max_segments)))
+    duration = float(video.get("duration") or 0)
+    if plan is None:
+        # 直接调用本函数时也按同一套自适应规则复算；显式 max_segments 已由
+        # plan_audio_coverage 做 API 安全上限（200）与耗时预算 clamp。
+        plan = plan_audio_coverage(duration, "standard", "tracklist", requested_max_segments=max_segments)
+    total = max(1, int(plan.get("max_segments") or 1))
+    planned_segments = max(1, int(plan.get("segment_count") or total))
+    step_seconds = float(plan.get("step_seconds") or 35.0)
+    window_seconds = float(plan.get("window_seconds") or AUDIO_COVERAGE_WINDOW_SECONDS)
 
     def on_progress(msg: str) -> None:
         if not msg:
@@ -725,29 +752,40 @@ async def build_audio_tracklist_results(
             progress = 20 + int(68 * (cur - 1) / den)
         update_job(job_id, stage="recognizing", message=msg, progress=max(20, progress))
 
-    duration = float(video.get("duration") or 0)
-    step_seconds = max(35.0, (duration - 12.0) / max(1, total - 1)) if total > 1 and duration > 12 else 35.0
     update_job(
         job_id,
         stage="recognizing",
-        message=f"正在下载音频并全片抽样识别（最多 {total} 段，约每 {step_seconds / 60:.1f} 分钟取一段）…",
+        message=f"正在下载音频并全片抽样识别（计划 {planned_segments} 段，约每 {step_seconds / 60:.1f} 分钟取一段，每段约 9 秒）…",
         progress=15,
-        scan_segments_used=total,
+        scan_segments_used=planned_segments,
     )
     raw = await recognize_tracklist(
         target,
         max_segments=total,
         step_seconds=step_seconds,
+        window_seconds=window_seconds,
+        use_mobile_scanner=bool(plan.get("is_long")),
+        time_budget_seconds=time_budget_seconds,
         on_progress=on_progress,
     )
     entries = raw.get("entries") or []
     failed_segments = int(raw.get("failed_segments") or 0)
-    total_segments = int(raw.get("total_segments") or 0)
-    if failed_segments:
-        existing = list(JOBS[job_id].get("warnings") or []) if job_id in JOBS else []
-        note = f"音频抽样有 {failed_segments}/{max(1, total_segments)} 段解码或指纹失败，可能漏歌；可重试或改用文字歌单。"
+    raw_total_segments = int(raw.get("total_segments") or 0)
+    total_segments = raw_total_segments or planned_segments
+    scanned_segments = int(raw.get("scanned_segments") or total_segments)
+    has_segment_stats = bool(raw_total_segments) and raw.get("hit_segments") is not None
+    hit_segments = int(raw.get("hit_segments") or 0) if has_segment_stats else None
+    stopped_early = bool(raw.get("stopped_early"))
+
+    def add_warning(note: str) -> None:
+        if job_id not in JOBS or not note:
+            return
+        existing = list(JOBS[job_id].get("warnings") or [])
         if note not in existing:
             update_job(job_id, warnings=existing + [note])
+
+    if failed_segments:
+        add_warning(f"音频抽样有 {failed_segments}/{max(1, total_segments)} 段解码或指纹失败，可能漏歌；可重试或改用文字歌单。")
 
     # 合并重复出现的同一首歌（按 标题+歌手），保留第一次出现的时间和出现次数
     merged: dict[str, dict[str, Any]] = {}
@@ -776,6 +814,39 @@ async def build_audio_tracklist_results(
             "occurrences": [start],
         }
     items = list(merged.values())
+    if has_segment_stats and hit_segments is not None:
+        add_warning(
+            f"音频共抽样扫描 {scanned_segments}/{total_segments} 段，命中 {hit_segments} 段，"
+            f"去重后识别出 {len(items)} 首歌。"
+        )
+        unhit = max(0, total_segments - hit_segments)
+        if stopped_early:
+            add_warning(
+                f"音频阶段达到时间上限，已扫描 {scanned_segments}/{total_segments} 段"
+                f"（命中 {hit_segments} 段），结果可能不完整；可重试或改用更轻的抽样强度。"
+            )
+        elif unhit > 0 and (
+            duration > AUDIO_COVERAGE_LONG_DURATION_SECONDS
+            or unhit >= max(2, int(total_segments * 0.25))
+        ):
+            add_warning(
+                f"音频有 {unhit}/{total_segments} 段未命中指纹（实际抽样 {scanned_segments} 段、"
+                f"命中 {hit_segments} 段）；若识别歌曲数明显少于预期，可提高抽样强度或粘贴文字歌单。"
+            )
+    update_job(
+        job_id,
+        scan_segments_used=scanned_segments,
+        audio_scan_stats={
+            "planned_segments": planned_segments,
+            "total_segments": total_segments,
+            "scanned_segments": scanned_segments,
+            "hit_segments": hit_segments,
+            "failed_segments": failed_segments,
+            "stopped_early": stopped_early,
+            "distinct_entries": len(entries),
+            "songs": len(items),
+        },
+    )
     update_job(job_id, stage="matching", message=f"音频扫描命中 {len(items)} 首，正在匹配 {platform_names} 候选…", progress=90)
 
     sem = asyncio.Semaphore(4)
@@ -837,7 +908,12 @@ async def build_audio_tracklist_results(
     results = list(await asyncio.gather(*[match_one(i, it) for i, it in enumerate(items)]))
     warnings = platform_warning(platform_errors, platforms)
     if warnings:
-        update_job(job_id, warnings=warnings)
+        # 不要覆盖前面已写入的覆盖率/失败分段 warning（平台报错只是补充说明）。
+        existing = list(JOBS[job_id].get("warnings") or []) if job_id in JOBS else []
+        for warning in warnings:
+            if warning not in existing:
+                existing.append(warning)
+        update_job(job_id, warnings=existing)
     return results
 
 
@@ -1039,25 +1115,43 @@ async def _execute_job(job_id: str, started: float) -> None:
             else:
                 duration = float(video.get("duration") or 0)
                 scan = job.get("scan") or "quick"
-                if job.get("max_segments"):
-                    max_segments = min(18, max(1, int(job["max_segments"])))
-                elif scan == "quick":
-                    max_segments = 6
-                elif scan == "full":
-                    max_segments = 18
-                else:
-                    max_segments = 12
+                plan = plan_audio_coverage(
+                    duration,
+                    scan,
+                    strategy,
+                    requested_max_segments=job.get("max_segments"),
+                )
+                max_segments = int(plan["max_segments"])
+                audio_timeout = min(AUDIO_PHASE_TIMEOUT_SECONDS, remaining)
+                time_budget_seconds = max(10.0, audio_timeout - AUDIO_PHASE_SAFETY_MARGIN_SECONDS)
                 audio_results = await _timed(
-                    build_audio_tracklist_results(job_id, audio_target, video, max_segments, platforms),
-                    min(180.0, remaining),
+                    build_audio_tracklist_results(
+                        job_id,
+                        audio_target,
+                        video,
+                        max_segments,
+                        platforms,
+                        plan=plan,
+                        time_budget_seconds=time_budget_seconds,
+                    ),
+                    audio_timeout,
                     "音频抽样扫描与匹配",
                 )
                 audio_message = f"完成：音频抽样命中 {len(audio_results)} 首歌，已匹配 {platform_names} 候选"
                 audio_warnings = [
                     "音频仅在文字歌单为空时作为兜底；本次按全片均匀抽样，可能漏歌或把不同版本识别成同一首。"
                 ]
-                if duration > 0 and max_segments < 18:
-                    audio_warnings.append(f"本次只抽样 {max_segments} 段以减少等待；如果漏歌，可改用“标准”或“完整”抽样，或粘贴文字歌单。")
+                if plan.get("is_long"):
+                    audio_warnings.append(
+                        f"长视频已自适应抽样 {plan['segment_count']} 段"
+                        f"（约每 {float(plan['step_seconds']) / 60:.1f} 分钟取一段、每段约 9 秒）；"
+                        "若仍有漏歌，可改用“标准”或“完整”抽样，或粘贴文字歌单。"
+                    )
+                elif duration > 0 and max_segments < 18:
+                    audio_warnings.append(
+                        f"本次只抽样 {plan['segment_count']} 段以减少等待；如果漏歌，"
+                        "可改用“标准”或“完整”抽样，或粘贴文字歌单。"
+                    )
             return audio_results, audio_message, audio_warnings
 
         if mode_used == "text":
@@ -1221,7 +1315,9 @@ class AnalyzeRequest(BaseModel):
     mode: str = "smart"  # smart | text | audio
     scan: str = "quick"  # quick | standard | full
     audio_strategy: str = "auto"  # auto | single | tracklist
-    max_segments: Optional[int] = Field(default=None, ge=1, le=24)
+    # 上限放宽到音频覆盖计划的全局安全上限；长视频会在
+    # plan_audio_coverage 内再按音频阶段耗时预算二次 clamp。
+    max_segments: Optional[int] = Field(default=None, ge=1, le=AUDIO_COVERAGE_MAX_SEGMENTS)
     platforms: list[str] = Field(default_factory=lambda: list(PLATFORMS))
 
 

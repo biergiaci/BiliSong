@@ -62,7 +62,7 @@
           <button class="btn subtle" id="pasteBtn" title="从剪贴板读取">粘贴</button>
           <button class="btn primary" id="startBtn" disabled>开始识歌 <span>→</span></button>
         </div>
-        <div class="hint" id="modeHint">智能模式：优先解析歌单文字并同时匹配三个平台；没有文字才用少量音频抽样兜底。</div>
+        <div class="hint" id="modeHint">智能模式：优先解析歌单文字并匹配所选平台；没有文字时才用音频抽样兜底，长视频会自动加密。</div>
         <div class="match-platforms" role="group" aria-label="匹配平台">
           <span>匹配平台</span>
           <label><input type="checkbox" data-match-platform="netease" checked /> 网易云音乐</label>
@@ -75,20 +75,20 @@
           <div class="adv-grid">
             <label>扫描强度
               <select id="scanSelect">
-                <option value="quick" selected>快速抽样 · 最多 6 段（全片均匀取点）</option>
-                <option value="standard">标准抽样 · 最多 12 段（全片均匀取点）</option>
-                <option value="full">细致抽样 · 最多 18 段（全片均匀取点）</option>
+                <option value="quick" selected>快速抽样 · 短/中视频最多 6 段；长视频自动加密</option>
+                <option value="standard">标准抽样 · 短/中视频最多 12 段；长视频自动加密</option>
+                <option value="full">细致抽样 · 短/中视频最多 18 段；长视频全程加密</option>
               </select>
             </label>
             <label>识别策略
               <select id="strategySelect">
-                <option value="auto" selected>自动（短曲单曲识别，长视频仅做少量音频兜底）</option>
+                <option value="auto" selected>自动（短曲单曲识别；长视频多段均匀抽样并自动加密）</option>
                 <option value="single">单曲识别（整段只找一首）</option>
-                <option value="tracklist">多段均匀抽样（按时间分段，不做密集扫描）</option>
+                <option value="tracklist">多段均匀抽样（按时间分段，长视频自动加密）</option>
               </select>
             </label>
           </div>
-          <div class="adv-note">默认先走文字歌单，通常几秒即可；音频只作兜底，最多均匀抽样 18 段，可随时取消，卡住超时会自动停止。</div>
+          <div class="adv-note">默认先走文字歌单，通常几秒即可；音频只作兜底，短/中视频按所选强度最多抽样 6/12/18 段，长视频会按视频时长自动增加段数、尽量覆盖整段歌单。可随时取消，卡住或超时会自动停止。</div>
         </details>
 
         <div class="search-card-foot">

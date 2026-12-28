@@ -1,7 +1,10 @@
 """Bilibili 公开接口：解析 BV、视频信息、置顶/热门评论、封面。"""
 from __future__ import annotations
 
+import asyncio
+import html
 import re
+import time
 from typing import Any
 
 import httpx
@@ -19,6 +22,183 @@ BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})", re.IGNORECASE)
 VIDEO_BVID_RE = re.compile(r"bilibili\.com/video/(BV[0-9A-Za-z]{10})", re.IGNORECASE)
 SHORT_URL_RE = re.compile(r"(?:https?://)?(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z]+", re.IGNORECASE)
 PAGE_RE = re.compile(r"[?&]p=(\d+)", re.IGNORECASE)
+REPLY_API_URL = "https://api.bilibili.com/x/v2/reply"
+REPLY_REPLY_API_URL = "https://api.bilibili.com/x/v2/reply/reply"
+_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+# 歌单续帖的“行首时间轴”：0:00 / 2:07:46 / [01:02:03] / (1:02) 等。
+_PLAYLIST_LINE_TS_RE = re.compile(
+    r"^\s*[\[\(（【]?\s*(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?(?!\d)"
+)
+
+
+def _decode_comment_text(text: Any) -> str:
+    """解码评论正文：HTML 实体转回字符，``<br>`` 转成换行，并统一换行符/行尾空白。"""
+    raw = str(text or "")
+    raw = _BR_RE.sub("\n", raw)
+    raw = html.unescape(raw)
+    # 有些正文会把 <br> 再转义成 &lt;br&gt;，解码后再处理一次。
+    raw = _BR_RE.sub("\n", raw)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.rstrip() for line in raw.split("\n")).strip()
+
+
+def _looks_like_playlist_continuation(text: str) -> bool:
+    """仅当文本至少有 2 行“行首时间轴 + 非空内容”时才当作歌单续帖。
+
+    不凭长度判断，因此 UP 的长篇闲聊/单句回复不会被拼进置顶歌单。
+    """
+    if not text:
+        return False
+    timestamp_lines = 0
+    for line in str(text).splitlines():
+        match = _PLAYLIST_LINE_TS_RE.match(line)
+        if not match:
+            continue
+        rest = line[match.end():].strip(" \t[]()（）【】-—–~·.:：|、")
+        if not rest:
+            continue
+        timestamp_lines += 1
+        if timestamp_lines >= 2:
+            return True
+    return False
+
+
+def _merge_pinned_comment(main: str, continuations: list[str]) -> str:
+    """把续帖按接口顺序接在主评论之后，按行去重并保留首次出现的原文时间轴。"""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for text in [main, *continuations]:
+        if not text:
+            continue
+        for line in str(text).splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            key = re.sub(r"\s+", " ", stripped)
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(stripped)
+    return "\n".join(lines)
+
+
+async def _fetch_pinned_replies(
+    client: Any,
+    aid: Any,
+    root_rpid: Any,
+    upper_mid: Any,
+    *,
+    page_size: int = 20,
+    max_pages: int = 30,
+    time_budget: float | None = 8.0,
+) -> tuple[list[str], str]:
+    """分页读取置顶评论的楼中楼，只返回 UP 本人发布的“歌单续帖”。
+
+    返回 ``(continuations, note)``：continuations 是已解码、按接口分页/条目顺序排列
+    并按正文去重后的续帖文本；note 是失败/受限时的简短原因（成功时为空）。
+    接口、网络或数据格式异常全部在内部吸收，不会拖垮视频信息返回。
+    ``time_budget`` 给整个续帖抓取设总时限，避免多层分页耗尽调用方的整体超时预算。
+    """
+    if root_rpid in (None, "") or upper_mid in (None, ""):
+        return [], ""
+    if page_size <= 0 or max_pages <= 0:
+        return [], ""
+    upper_mid_key = str(upper_mid).strip()
+    if not upper_mid_key:
+        return [], ""
+
+    continuations: list[str] = []
+    seen_continuation_keys: set[str] = set()
+    seen_reply_ids: set[str] = set()
+    note = ""
+    deadline = (
+        time.monotonic() + time_budget
+        if time_budget is not None and time_budget > 0
+        else None
+    )
+    params_base = {"type": 1, "oid": aid, "root": root_rpid, "ps": page_size, "sort": 2}
+
+    for pn in range(1, max_pages + 1):
+        try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    note = "读取置顶评论续帖超时，已跳过剩余续帖"
+                    break
+                resp = await asyncio.wait_for(
+                    client.get(REPLY_REPLY_API_URL, params={**params_base, "pn": pn}),
+                    timeout=remaining,
+                )
+            else:
+                resp = await client.get(REPLY_REPLY_API_URL, params={**params_base, "pn": pn})
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001 - 续帖只是增强信息，不能让视频信息整体失败
+            note = f"获取置顶评论续帖失败（{exc}），已跳过剩余续帖"
+            break
+        if not isinstance(payload, dict):
+            note = "置顶评论续帖返回格式异常，已跳过剩余续帖"
+            break
+        if payload.get("code") != 0:
+            note = f"置顶评论续帖接口受限（code={payload.get('code')}），已跳过剩余续帖"
+            break
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            break
+        replies = data.get("replies")
+        if not isinstance(replies, list) or not replies:
+            break
+        page_info = data.get("page") if isinstance(data.get("page"), dict) else {}
+        try:
+            effective_size = int(page_info.get("size") or page_size)
+        except (TypeError, ValueError):
+            effective_size = page_size
+        if effective_size <= 0:
+            effective_size = page_size
+
+        fresh_replies = 0
+        for reply in replies:
+            if not isinstance(reply, dict):
+                continue
+            rpid = reply.get("rpid")
+            rpid_key = str(rpid).strip() if rpid not in (None, "") else ""
+            if rpid_key:
+                if rpid_key in seen_reply_ids:
+                    continue
+                seen_reply_ids.add(rpid_key)
+            fresh_replies += 1
+
+            member = reply.get("member")
+            member_mid = member.get("mid") if isinstance(member, dict) else None
+            if member_mid in (None, "") or str(member_mid).strip() != upper_mid_key:
+                continue
+            content = reply.get("content")
+            message = content.get("message") if isinstance(content, dict) else ""
+            decoded = _decode_comment_text(message)
+            if not decoded or not _looks_like_playlist_continuation(decoded):
+                continue
+            text_key = re.sub(r"\s+", "", decoded)
+            if text_key in seen_continuation_keys:
+                continue
+            seen_continuation_keys.add(text_key)
+            continuations.append(decoded)
+
+        if fresh_replies == 0:
+            # 整页 rpid 都与之前重复，说明分页没有前进，立即停止以免重复请求/拼接。
+            break
+        try:
+            total_count = int(page_info.get("count") or 0)
+        except (TypeError, ValueError):
+            total_count = 0
+        if len(replies) < effective_size:
+            break
+        if total_count > 0 and pn * effective_size >= total_count:
+            break
+        cursor = data.get("cursor")
+        if isinstance(cursor, dict) and cursor.get("is_end"):
+            break
+        if pn == max_pages:
+            note = f"置顶评论续帖超过 {max_pages} 页，已停止读取"
+    return continuations, note
 
 
 def extract_page(url_or_text: str) -> int:
@@ -91,12 +271,13 @@ async def fetch_video_info(url_or_text: str, cookie: str | None = None) -> dict[
         ]
 
         pinned_comment = ""
+        pinned_main_comment = ""
         hot_comments: list[dict[str, Any]] = []
         comment_note = ""
         if aid:
             try:
                 reply_resp = await client.get(
-                    "https://api.bilibili.com/x/v2/reply",
+                    REPLY_API_URL,
                     params={"type": 1, "oid": aid, "pn": 1, "ps": 20, "sort": 2},
                 )
                 reply_json = reply_resp.json()
@@ -108,17 +289,36 @@ async def fetch_video_info(url_or_text: str, cookie: str | None = None) -> dict[
                     if not top_upper:
                         top_upper = rdata.get("top")
                     if top_upper and isinstance(top_upper, dict):
-                        pinned_comment = ((top_upper.get("content") or {}).get("message") or "").strip()
+                        top_content = top_upper.get("content")
+                        pinned_main_comment = _decode_comment_text(
+                            top_content.get("message") if isinstance(top_content, dict) else ""
+                        )
+                        pinned_comment = pinned_main_comment
+                        top_rpid = top_upper.get("rpid")
+                        top_member = top_upper.get("member")
+                        top_mid = top_member.get("mid") if isinstance(top_member, dict) else None
+                        if pinned_main_comment and top_rpid not in (None, "") and top_mid not in (None, ""):
+                            continuations, reply_note = await _fetch_pinned_replies(
+                                client, aid, top_rpid, top_mid
+                            )
+                            if continuations:
+                                pinned_comment = _merge_pinned_comment(pinned_main_comment, continuations)
+                            if reply_note:
+                                comment_note = reply_note
                     for r in (rdata.get("replies") or [])[:8]:
-                        msg = ((r.get("content") or {}).get("message") or "").strip()
+                        if not isinstance(r, dict):
+                            continue
+                        content = r.get("content")
+                        msg = _decode_comment_text(content.get("message") if isinstance(content, dict) else "")
                         if not msg:
                             continue
-                        if msg == pinned_comment:
+                        if msg == pinned_comment or msg == pinned_main_comment:
                             continue
+                        member = r.get("member")
                         hot_comments.append({
                             "message": msg,
                             "likes": r.get("like", 0),
-                            "author": ((r.get("member") or {}).get("uname") or ""),
+                            "author": ((member.get("uname") if isinstance(member, dict) else "") or ""),
                         })
                     if not pinned_comment and not hot_comments:
                         comment_note = "该视频暂无可用评论"

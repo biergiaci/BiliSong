@@ -25,8 +25,8 @@ android {
         applicationId 'com.bilisong.mobile'
         minSdk 24
         targetSdk 34
-        versionCode 12
-        versionName '2.5.5'
+        versionCode 13
+        versionName '2.5.6'
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -62,6 +62,13 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    packaging {
+        jniLibs {
+            // 原生库改用压缩存放，安装时由系统解压，可显著缩小 APK。
+            useLegacyPackaging = true
+        }
+    }
 }
 
 chaquopy {
@@ -78,6 +85,25 @@ chaquopy {
             install 'qrcode==8.3.1'
             install 'cryptography==42.0.8'
             install 'numpy==1.26.2'
+        }
+    }
+}
+
+// 构建后裁剪第三方 Python 依赖里不会用到的测试、文档和开发头文件。
+// 只处理 requirements-common.imy，不动 Chaquopy 自带的 bootstrap/stdlib。
+tasks.matching {
+    it.name.startsWith('generateReleasePythonRequirements') && it.name.endsWith('Assets')
+}.configureEach { task ->
+    task.doLast {
+        def requirementsDir = layout.buildDirectory.dir('python/assets/requirements').get().asFile
+        def pruneScript = rootProject.file('prune_python_requirements.py')
+        if (buildPythonPath && requirementsDir.exists() && pruneScript.exists()) {
+            def process = new ProcessBuilder(
+                buildPythonPath, pruneScript.absolutePath, requirementsDir.absolutePath
+            ).inheritIO().start()
+            if (process.waitFor() != 0) {
+                throw new GradleException('剪裁 Python 依赖失败')
+            }
         }
     }
 }

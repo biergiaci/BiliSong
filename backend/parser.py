@@ -1,6 +1,7 @@
 """B站歌单文字解析：从简介、置顶评论、热评、分P标题中提取“时间 + 歌名 + 歌手”。"""
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from typing import Any
@@ -36,7 +37,9 @@ PROMO_KEYWORDS = ("三连", "一键三连", "投币", "求个", "私信", "粉�
 
 
 def normalize_text(text: str) -> str:
-    normalized = unicodedata.normalize("NFKC", text or "")
+    # 评论区/简介接口与手动粘贴的文本可能带 &#39;、&amp; 等 HTML 实体，先解码再规范化。
+    decoded = html.unescape(str(text or ""))
+    normalized = unicodedata.normalize("NFKC", decoded)
     return "".join(c for c in normalized if ord(c) <= 0xFFFF and c not in ("\ufe0f", "\u200d"))
 
 

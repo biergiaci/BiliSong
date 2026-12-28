@@ -3,12 +3,178 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import os
 import re
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
+
+
+# ---------------------------------------------------------------------------
+# 音频抽样覆盖计划（纯函数，可单测）
+# ---------------------------------------------------------------------------
+# 2026-12-28 实测 BV1sWDeBaEkH（14784 秒 R&B 合集，DASH 音频约 383MB）：
+#   - 整段音频下载约 94 秒（约 0.0064 秒/视频秒）；
+#   - 单段 ffmpeg 解码 0.09–0.24 秒、指纹编码 0.05–0.09 秒、
+#     网易云指纹请求 0.41–0.57 秒，加 0.25 秒节流约 0.8–0.95 秒/段。
+# 预算常量在实测值上留出约 35% 余量，用于在长视频上自动限制段数。
+# 音频阶段硬上限 AUDIO_PHASE_TIMEOUT_SECONDS=390s 包含：
+#   - 扫描器时间预算 390-15=375s（15s 安全余量用于已开始的单段超时/收尾）；
+#   - 其中再为多平台候选匹配预留 AUDIO_SCAN_MATCH_RESERVE_SECONDS=45s。
+# 任务总超时 JOB_TIMEOUT_SECONDS=480s，扫描结束后仍有约 90s 余量，避免任务被外层硬截断。
+AUDIO_SCAN_SEGMENTS: dict[str, int] = {"quick": 6, "standard": 12, "full": 18}
+AUDIO_LONG_TARGET_INTERVALS: dict[str, float] = {
+    "quick": 180.0,
+    "standard": 120.0,
+    "full": 90.0,
+}
+AUDIO_COVERAGE_LONG_DURATION_SECONDS = 900.0
+AUDIO_COVERAGE_MAX_SEGMENTS = 200
+AUDIO_COVERAGE_WINDOW_SECONDS = 12.0
+AUDIO_FINGERPRINT_WINDOW_SECONDS = 9.0
+AUDIO_COVERAGE_TAIL_SECONDS = 12.0
+AUDIO_PHASE_TIMEOUT_SECONDS = 390.0
+AUDIO_SCAN_SAFETY_MARGIN_SECONDS = 15.0
+AUDIO_SCAN_MATCH_RESERVE_SECONDS = 45.0
+AUDIO_SEGMENT_BUDGET_SECONDS = 1.2
+AUDIO_DOWNLOAD_SECONDS_PER_MEDIA_SECOND = 0.0085
+AUDIO_MIN_DOWNLOAD_BUDGET_SECONDS = 10.0
+
+
+def estimate_audio_scan_seconds(duration_seconds: float, segment_count: int) -> float:
+    """按实测基准保守估算“下载音频 + 分段扫描”耗时（秒）。"""
+    duration = max(0.0, float(duration_seconds or 0.0))
+    download = max(
+        AUDIO_MIN_DOWNLOAD_BUDGET_SECONDS,
+        duration * AUDIO_DOWNLOAD_SECONDS_PER_MEDIA_SECOND,
+    )
+    return download + max(0, int(segment_count)) * AUDIO_SEGMENT_BUDGET_SECONDS
+
+
+def _coverage_windows(
+    duration: float,
+    step_seconds: float,
+    window_seconds: float,
+    max_segments: int,
+) -> list[tuple[float, float]]:
+    """与 mobile_recognizer._plan_segments / resona.plan_tracklist_segments 对齐的窗口规划。"""
+    if duration <= 2.0:
+        return []
+    windows: list[tuple[float, float]] = []
+    cur = 0.0
+    while cur + 4.0 < duration and len(windows) < max(1, max_segments):
+        seg_end = min(duration, cur + window_seconds)
+        if seg_end - cur >= 3.5:
+            windows.append((round(cur, 2), round(seg_end, 2)))
+        cur += step_seconds
+    return windows
+
+
+def _affordable_long_segments(duration: float) -> int:
+    download = max(
+        AUDIO_MIN_DOWNLOAD_BUDGET_SECONDS,
+        duration * AUDIO_DOWNLOAD_SECONDS_PER_MEDIA_SECOND,
+    )
+    available = max(
+        0.0,
+        AUDIO_PHASE_TIMEOUT_SECONDS
+        - AUDIO_SCAN_SAFETY_MARGIN_SECONDS
+        - AUDIO_SCAN_MATCH_RESERVE_SECONDS
+        - download,
+    )
+    return max(1, int(available / AUDIO_SEGMENT_BUDGET_SECONDS + 1e-9))
+
+
+def plan_audio_coverage(
+    duration_seconds: float,
+    scan: str = "quick",
+    strategy: str = "auto",
+    requested_max_segments: int | None = None,
+) -> dict[str, Any]:
+    """自适应规划全片音频抽样。
+
+    短/中视频（duration <= 900 秒）保持原有 quick/standard/full = 6/12/18 上限与
+    ``max(35, (duration-12)/(total-1))`` 步长，不改变既有体验。
+    长视频（>900 秒，且非 single 策略）按 scan 目标间隔（quick=180s、
+    standard=120s、full=90s）提高段数，并受 ``AUDIO_COVERAGE_MAX_SEGMENTS``
+    与音频阶段耗时预算双重上限约束；4 小时视频分别约为 84 / 125 / 166 段。
+
+    ``requested_max_segments`` 是显式传入的段数上限（API 的 max_segments）：
+    短/中视频沿用 1..18 clamp；长视频允许放宽到预算允许的段数（最多 200）。
+    返回的 ``segments`` 已按实际扫描器窗口算法展开，首窗口从 0 开始，
+    窗口终点不会超过视频总时长。
+    """
+    duration = max(0.0, float(duration_seconds or 0.0))
+    scan_key = str(scan or "quick").strip().lower()
+    if scan_key not in AUDIO_SCAN_SEGMENTS:
+        # 与历史 app 行为一致：未识别的 scan 走 standard/12 段。
+        scan_key = "standard"
+    strategy_key = str(strategy or "auto").strip().lower()
+    if strategy_key not in ("auto", "single", "tracklist"):
+        strategy_key = "auto"
+
+    requested: int | None
+    try:
+        requested = int(requested_max_segments) if requested_max_segments is not None else None
+    except (TypeError, ValueError):
+        requested = None
+    if requested is not None and requested <= 0:
+        requested = None
+
+    window = AUDIO_COVERAGE_WINDOW_SECONDS
+    span = max(0.0, duration - AUDIO_COVERAGE_TAIL_SECONDS)
+    base_segments = AUDIO_SCAN_SEGMENTS[scan_key]
+
+    if strategy_key == "single":
+        max_segments = 1
+        step = 0.0
+        is_long = False
+        segments = _coverage_windows(duration, 35.0, window, 1)
+    else:
+        is_long = duration > AUDIO_COVERAGE_LONG_DURATION_SECONDS
+        if not is_long:
+            if requested is not None:
+                max_segments = max(1, min(requested, 18))
+            else:
+                max_segments = base_segments
+        else:
+            safe_cap = max(
+                1,
+                min(
+                    AUDIO_COVERAGE_MAX_SEGMENTS,
+                    _affordable_long_segments(duration),
+                ),
+            )
+            if requested is not None:
+                max_segments = max(1, min(requested, safe_cap))
+            else:
+                interval = AUDIO_LONG_TARGET_INTERVALS[scan_key]
+                target_count = int(math.ceil(span / interval)) + 1 if span > 0 else 1
+                # 刚过 900 秒时目标间隔推出的段数可能少于短/中视频的 6/12/18，
+                # 取 max 保证长视频密度不会反而下降。
+                max_segments = max(base_segments, target_count)
+                max_segments = max(1, min(max_segments, safe_cap))
+        if max_segments > 1 and duration > AUDIO_COVERAGE_TAIL_SECONDS:
+            step = max(35.0, span / (max_segments - 1))
+        else:
+            step = 35.0
+        segments = _coverage_windows(duration, step, window, max_segments)
+
+    return {
+        "scan": scan_key,
+        "strategy": strategy_key,
+        "duration_seconds": duration,
+        "is_long": is_long,
+        "max_segments": max_segments,
+        "segment_count": len(segments),
+        "step_seconds": round(float(step), 6),
+        "window_seconds": window,
+        "fingerprint_window_seconds": AUDIO_FINGERPRINT_WINDOW_SECONDS,
+        "segments": segments,
+        "estimated_seconds": round(estimate_audio_scan_seconds(duration, len(segments)), 3),
+    }
 
 
 def _mobile_mode() -> bool:
@@ -117,24 +283,32 @@ async def recognize_tracklist(
     max_segments: int = 18,
     step_seconds: float = 35.0,
     window_seconds: float = 12.0,
+    use_mobile_scanner: bool = False,
+    time_budget_seconds: float | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """对长视频/长音频分段识别，返回带时间轴的曲目列表。"""
-    if _mobile_mode():
+    requested = max(1, min(AUDIO_COVERAGE_MAX_SEGMENTS, int(max_segments)))
+    # 移动端本来就走纯 NCM 扫描；桌面端的长视频自适应计划（或 >18 段的新计划）也走
+    # 同一条解码/指纹链路：它只下载压缩音频并按窗口解码，不必把 4 小时音轨展开成
+    # 44.1kHz 双声道 WAV，也不需要每段调用两次外部指纹（resona 双引擎在 4 小时
+    # 长度上会明显超出任务预算）。短/中视频（<=18 段）仍保留原 resona 路径。
+    if _mobile_mode() or use_mobile_scanner or requested > 18:
         from backend.mobile_recognizer import recognize_tracklist as recognize_tracklist_mobile
 
         return await recognize_tracklist_mobile(
             target,
-            max_segments=max_segments,
+            max_segments=requested,
             step_seconds=step_seconds,
             window_seconds=window_seconds,
+            time_budget_seconds=time_budget_seconds,
             on_progress=on_progress,
         )
     _, build_tracklist = _load_resona()
     kwargs = dict(
         step_seconds=step_seconds,
         window_seconds=window_seconds,
-        max_segments=max(1, min(18, int(max_segments))),
+        max_segments=requested,
         engines=["shazam", "ncm"],
         verify_matches=False,
         use_silence_gaps=False,
