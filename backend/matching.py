@@ -18,7 +18,7 @@ _FILE_EXT_RE = re.compile(
 )
 _BRACKET_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
-_ARTIST_SPLIT_RE = re.compile(r"[/／、,，&＆;；|｜]+|\s+(?:feat\.?|ft\.?|with|x)\s+", re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(r"[/／、,，&＆;；|｜_]+|\s+(?:feat\.?|ft\.?|with|x)\s+", re.IGNORECASE)
 _INLINE_CREDIT_RE = re.compile(r"^\s*(.+?)\s*[-—–]\s*(.+?)\s*$")
 # 「渡 The Crossing」这类“中文歌名 + 拉丁副标题”：平台曲库通常只登记中文主标题。
 _CJK_LATIN_SUBTITLE_RE = re.compile(
@@ -322,15 +322,26 @@ def candidate_relevance(
     artist: Any = "",
     *,
     relaxed: bool = False,
+    allow_inline_credit: bool = True,
 ) -> float | None:
-    """候选与目标歌曲的相关度；0 表示跑偏，None 表示不应展示。"""
+    """候选与目标歌曲的相关度；0 表示跑偏，None 表示不应展示。
+
+    ``allow_inline_credit=False`` 时只看候选自带的 name/artists 字段，
+    不从“歌名 - 歌手”这类内嵌写法的 name 里反推新的切分组合；
+    用于比较“歌名/歌手”两种顺序哪一个与平台返回字段更直接吻合。
+    """
     has_artist = bool(_artist_parts(artist))
     target_base = title_keys(title)
     for alias in _title_aliases(title):
         if alias not in target_base:
             target_base.append(alias)
     best: float | None = None
-    for candidate_name, candidate_artist in _candidate_forms(candidate, title, artist):
+    forms = (
+        _candidate_forms(candidate, title, artist)
+        if allow_inline_credit
+        else [(candidate.get("name") or "", candidate.get("artists") or "")]
+    )
+    for candidate_name, candidate_artist in forms:
         target_keys = list(target_base)
         for key in _embedded_artist_keys(title, artist, candidate_artist):
             if key not in target_keys:

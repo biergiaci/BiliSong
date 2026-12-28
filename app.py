@@ -37,14 +37,19 @@ for _p in (DATA_DIR, HISTORY_DIR):
 
 from backend.bilibili import extract_bvid, extract_page, fetch_image_bytes, fetch_video_info
 from backend.kugou import KugouError, kugou_client
-from backend.matching import build_search_queries, is_placeholder_artist, rank_candidates
+from backend.matching import (
+    build_search_queries,
+    candidate_relevance,
+    is_placeholder_artist,
+    rank_candidates,
+)
 from backend.netease import ncm_client
 from backend.parser import format_timestamp, parse_from_video
 from backend.qqmusic import QQMusicError, qq_client
 from backend.recognizer import extract_audio_queries, recognize_single, recognize_tracklist
 
 APP_NAME = "B站听歌收藏助手"
-APP_VERSION = "2.5.4"
+APP_VERSION = "2.5.5"
 MOBILE_KEY_FILE = DATA_DIR / "mobile_access.txt"
 MOBILE_COOKIE_NAME = "bilisong_key"
 MOBILE_HEADER_NAME = "X-BiliSong-Key"
@@ -594,17 +599,79 @@ async def build_text_results(
 
     async def match_one(i: int, song: dict[str, Any]) -> dict[str, Any]:
         nonlocal completed
-        details: dict[str, dict[str, Any]] = {}
         async with sem:
-            cleaned = await search_all_platforms(
-                song.get("query") or song["title"],
-                platforms,
-                limit=5,
-                platform_errors=platform_errors,
-                title=song.get("title") or song.get("query") or "",
-                artist="" if is_placeholder_artist(song.get("artist")) else (song.get("artist") or ""),
-                platform_details=details,
-            )
+            title = str(song.get("title") or song.get("query") or "")
+            raw_artist = str(song.get("artist") or "")
+            artist = "" if is_placeholder_artist(raw_artist) else raw_artist
+
+            async def search_orientation(
+                target_title: str,
+                target_artist: str,
+            ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
+                local_details: dict[str, dict[str, Any]] = {}
+                local_errors: dict[str, str] = {}
+                found = await search_all_platforms(
+                    f"{target_title} {target_artist}".strip() or target_title,
+                    platforms,
+                    limit=5,
+                    platform_errors=local_errors,
+                    title=target_title,
+                    artist=target_artist,
+                    platform_details=local_details,
+                )
+                return found, local_details, local_errors
+
+            def orientation_score(
+                found: list[dict[str, Any]],
+                target_title: str,
+                target_artist: str,
+            ) -> tuple[float, int]:
+                scores: list[float] = []
+                for candidate in found:
+                    if candidate.get("relaxed_match"):
+                        continue
+                    score = candidate_relevance(
+                        candidate,
+                        target_title,
+                        target_artist,
+                        allow_inline_credit=False,
+                    )
+                    if score is not None:
+                        scores.append(score)
+                return (max(scores) if scores else -1.0, len(found))
+
+            cleaned, details, errors = await search_orientation(title, artist)
+            query_title, query_artist = title, artist
+            # “歌手-歌名”与“歌名-歌手”字面无法可靠区分：先用默认顺序检索；
+            # 若没有精确命中（双平台/官方曲目缺失或候选跑偏），再交换顺序重试，
+            # 选择更有把握的一侧，避免把 QQ 音乐里明明存在的歌判成“未匹配”。
+            if (
+                song.get("order_ambiguous")
+                and title
+                and artist
+                and title.strip().lower() != artist.strip().lower()
+            ):
+                best_score, best_count = orientation_score(cleaned, title, artist)
+                if best_score < 3.7:
+                    swapped_title, swapped_artist = artist, title
+                    swapped_cleaned, swapped_details, swapped_errors = await search_orientation(
+                        swapped_title, swapped_artist
+                    )
+                    swapped_score, swapped_count = orientation_score(
+                        swapped_cleaned, swapped_title, swapped_artist
+                    )
+                    if (
+                        swapped_score > best_score + 0.05
+                        or (
+                            swapped_score > 0
+                            and abs(swapped_score - best_score) <= 0.05
+                            and swapped_count > best_count
+                        )
+                    ):
+                        cleaned, details, errors = swapped_cleaned, swapped_details, swapped_errors
+                        query_title, query_artist = swapped_title, swapped_artist
+            if errors:
+                platform_errors.update(errors)
             completed += 1
             update_job(
                 job_id,
@@ -617,9 +684,9 @@ async def build_text_results(
             "time": song.get("time"),
             "start_seconds": song.get("time_seconds"),
             "end_seconds": None,
-            "query_title": song["title"],
-            "query_artist": "" if is_placeholder_artist(song.get("artist")) else (song.get("artist") or ""),
-            "query": song.get("query") or song["title"],
+            "query_title": query_title,
+            "query_artist": query_artist,
+            "query": f"{query_title} {query_artist}".strip() or query_title,
             "recognized_by": "text",
             "confidence": "text_playlist",
             "evidence": f"来自：{label}",

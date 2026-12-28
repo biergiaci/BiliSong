@@ -99,6 +99,16 @@ class ParserSongTitleTests(unittest.TestCase):
             [("AI", "薛之谦"), ("AI", "Kc")],
         )
 
+    def test_artist_first_lines_are_marked_ambiguous(self) -> None:
+        songs = parse_song_list("[00:00:00]001.卢广仲-刻在我心底的名字")
+        self.assertEqual(
+            [(s["title"], s["artist"], s["order_ambiguous"]) for s in songs],
+            [("卢广仲", "刻在我心底的名字", True)],
+        )
+        # 书名号与 feat 是明确的“歌名在前”，不需要交换顺序重试。
+        self.assertFalse(parse_song_list("《AI》薛之谦")[0]["order_ambiguous"])
+        self.assertFalse(parse_song_list("AI feat. 薛之谦")[0]["order_ambiguous"])
+
 
 class ArtistParsingTests(unittest.TestCase):
     def test_placeholders_are_recognized(self) -> None:
@@ -113,6 +123,7 @@ class ArtistParsingTests(unittest.TestCase):
 
     def test_artist_split_and_traditional_conversion(self) -> None:
         self.assertEqual(_artist_parts("薛之谦 / 韩红"), ["薛之谦", "韩红"])
+        self.assertEqual(_artist_parts("梁静茹_卢广仲"), ["梁静茹", "卢广仲"])
         self.assertEqual(_artist_parts("薛之謙"), ["薛之谦"])
         self.assertEqual(_artist_parts("Unknown Artist / 薛之谦"), ["薛之谦"])
         self.assertEqual(_artist_parts("N/A / 薛之谦"), ["薛之谦"])
@@ -142,6 +153,16 @@ class ArtistParsingTests(unittest.TestCase):
         self.assertEqual(_artist_score("冯沁苑 买辣椒也用券", "冯沁苑(买辣椒也用券)", "起风了"), 1.0)
         self.assertEqual(_artist_score("冯沁苑(买辣椒也用券)", "买辣椒也用券", "起风了") > 0, True)
         self.assertEqual(_artist_score("冯沁苑(买辣椒也用券)", "冯沁苑", "起风了") > 0, True)
+
+    def test_inline_credit_forms_can_be_disabled_for_orientation_scoring(self) -> None:
+        cover = {"name": "不是我不明白 - 梁静茹 _ 卢广仲", "artists": "影克"}
+        self.assertIsNotNone(candidate_relevance(cover, "梁静茹_卢广仲", "不是我不明白"))
+        clean_cover = candidate_relevance(cover, "梁静茹_卢广仲", "不是我不明白", allow_inline_credit=False)
+        self.assertIsNotNone(clean_cover)
+        self.assertLess(clean_cover, 3.5)
+        official = {"name": "不是我不明白", "artists": "梁静茹 / 卢广仲"}
+        self.assertEqual(candidate_relevance(official, "不是我不明白", "梁静茹_卢广仲"), 4.0)
+        self.assertEqual(candidate_relevance(official, "不是我不明白", "梁静茹_卢广仲", allow_inline_credit=False), 4.0)
         self.assertEqual(candidate_relevance(
             {"name": "起风了", "artists": "冯沁苑(买辣椒也用券)"}, "起风了", "买辣椒也用券"
         ), 4.0)

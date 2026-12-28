@@ -95,7 +95,14 @@ def _strip_prefixes(line: str) -> tuple[str, float | None]:
     return cur, timestamp
 
 
-def _split_title_artist(text: str) -> tuple[str, str]:
+def _split_title_artist(text: str) -> tuple[str, str, bool]:
+    """拆分“歌名 + 歌手”。
+
+    返回 ``(title, artist, order_ambiguous)``。中文歌单里既常见
+    ``歌名 - 歌手``（如 ``AI - 薛之谦``），也常见 ``歌手-歌名``
+    （如 ``卢广仲-刻在我心底的名字``）。连字符/斜杠无法单靠字面区分，
+    因此标记为可交换顺序，由后续带平台检索的匹配流程选择更可信的一侧。
+    """
     g_match = GUILLEMET_RE.search(text)
     if g_match:
         song = g_match.group(1).strip()
@@ -106,14 +113,19 @@ def _split_title_artist(text: str) -> tuple[str, str]:
         rest = re.sub(r"\s+by$", "", rest, flags=re.IGNORECASE).strip()
         rest = re.sub(r"^(?:发现|来自|音乐|歌曲|BGM)[:：\s]*", "", rest, flags=re.IGNORECASE).strip()
         if song:
-            return song, rest
+            return song, rest, False
+    sep_match = SEPARATOR_RE.search(text)
     parts = SEPARATOR_RE.split(text, maxsplit=1)
     if len(parts) == 2:
         left = parts[0].strip("《》「」『』\"' ")
         right = parts[1].strip("《》「」『』\"' ")
         if left and right and len(left) <= 60 and len(right) <= 40:
-            return left, right
-    return text.strip("《》「」『』\"' "), ""
+            separator = (sep_match.group(0) if sep_match else "").lower()
+            explicit_title_first = bool(
+                re.search(r"feat\.?|featuring|\bft\.?|\bby\b", separator)
+            )
+            return left, right, not explicit_title_first
+    return text.strip("《》「」『』\"' "), "", False
 
 
 def _is_noise_line(raw: str, cleaned: str, has_time: bool, *, prose_noise: bool = False) -> bool:
@@ -172,7 +184,7 @@ def parse_song_list(text: str, *, prose_noise: bool = False) -> list[dict[str, A
             cleaned = URL_RE.sub("", cleaned).strip()
             if _is_noise_line(piece, cleaned, timestamp is not None, prose_noise=prose_noise):
                 continue
-            title, artist = _split_title_artist(cleaned)
+            title, artist, order_ambiguous = _split_title_artist(cleaned)
             title = title.strip(" -–—~·.:：|、")
             if not title or len(title) < 1:
                 continue
@@ -189,6 +201,7 @@ def parse_song_list(text: str, *, prose_noise: bool = False) -> list[dict[str, A
             songs.append({
                 "title": title,
                 "artist": artist,
+                "order_ambiguous": order_ambiguous,
                 "query": query,
                 "raw": piece,
                 "time_seconds": timestamp,
