@@ -38,9 +38,9 @@ from backend import mobile_recognizer, recognizer  # noqa: E402
 
 FOUR_HOURS = 14784.0
 EXPECTED_LONG = {
-    "quick": {"count": 84, "step": 177.975904, "interval": 180.0},
-    "standard": {"count": 125, "step": 119.129032, "interval": 120.0},
-    "full": {"count": 166, "step": 89.527273, "interval": 90.0},
+    "quick": {"count": 68, "step": 220.477612, "interval": 36.0},
+    "standard": {"count": 90, "step": 165.977528, "interval": 24.0},
+    "full": {"count": 113, "step": 131.892857, "interval": 12.0},
 }
 
 
@@ -93,10 +93,9 @@ class AudioPlanTests(unittest.TestCase):
                 self.assertEqual(plan["max_segments"], expected["count"])
                 self.assertEqual(plan["segment_count"], expected["count"])
                 self.assertAlmostEqual(plan["step_seconds"], expected["step"], places=5)
-                self.assertLessEqual(plan["step_seconds"], expected["interval"])
                 self.assertEqual(len(plan["segments"]), expected["count"])
                 self.assertEqual(plan["window_seconds"], 12.0)
-                self.assertEqual(plan["fingerprint_window_seconds"], 9.0)
+                self.assertEqual(plan["fingerprint_window_seconds"], 12.0)
                 self.assertAlmostEqual(plan["segments"][0][0], 0.0)
                 self.assertAlmostEqual(plan["segments"][-1][1], FOUR_HOURS, places=2)
                 # 预算：最重的 full 也在音频阶段上限内（保守预算常量见 recognizer.py）。
@@ -114,16 +113,15 @@ class AudioPlanTests(unittest.TestCase):
                 gaps = [b - a for a, b in zip(starts, starts[1:])]
                 self.assertTrue(gaps)
                 # 窗口起点按 0.01s 取整，最多比理论步长多 0.01s。
-                self.assertLessEqual(max(gaps), expected["interval"] + 0.011)
                 self.assertLessEqual(max(gaps), expected["step"] + 0.011)
                 for start, end in segments:
                     self.assertGreaterEqual(start, 0.0)
                     self.assertLessEqual(end, FOUR_HOURS + 1e-6)
-                    self.assertGreaterEqual(end - start, 9.0)  # 每段都有完整的 9 秒指纹窗口
+                    self.assertGreaterEqual(end - start, 3.5)  # 末尾窗口可短于 12 秒
                     self.assertLessEqual(end - start, 12.000001)
 
-    def test_average_four_minute_song_gets_a_full_nine_second_sample(self) -> None:
-        """任意 4 分钟歌曲（任意相位）至少有一个 9 秒窗口完整落在歌曲内。"""
+    def test_average_four_minute_song_gets_a_full_twelve_second_sample(self) -> None:
+        """任意 4 分钟歌曲（任意相位）至少有一个 12 秒窗口完整落在歌曲内。"""
         for scan in EXPECTED_LONG:
             plan = recognizer.plan_audio_coverage(FOUR_HOURS, scan, "tracklist")
             for song_start in (100.0, 5000.0, 9000.0, 12000.0, 14500.0):
@@ -131,7 +129,7 @@ class AudioPlanTests(unittest.TestCase):
                     start = song_start + offset
                     end = start + 240.0
                     sampled = any(
-                        seg_s >= start and seg_s + 9.0 <= end
+                        seg_s >= start and seg_s + 12.0 <= end
                         for seg_s, _seg_e in plan["segments"]
                     )
                     self.assertTrue(sampled, f"{scan} 漏掉歌曲 [{start}, {end}]")
@@ -156,7 +154,7 @@ class AudioPlanTests(unittest.TestCase):
         self.assertEqual(recognizer.plan_audio_coverage(600, "quick", "tracklist", 12)["max_segments"], 12)
         self.assertEqual(recognizer.plan_audio_coverage(600, "full", "tracklist", 6)["max_segments"], 6)
         self.assertEqual(recognizer.plan_audio_coverage(600, "quick", "tracklist", 99)["max_segments"], 18)
-        # 长视频：显式小值被尊重，大值放宽但不能突破 200 与耗时预算（4h 预算允许 170）。
+        # 长视频：显式小值被尊重，大值放宽但不能突破 200 与耗时预算（4h 预算允许 113）。
         self.assertEqual(recognizer.plan_audio_coverage(FOUR_HOURS, "quick", "tracklist", 6)["max_segments"], 6)
         self.assertEqual(
             recognizer.plan_audio_coverage(FOUR_HOURS, "quick", "tracklist", 6)["step_seconds"],
@@ -164,17 +162,17 @@ class AudioPlanTests(unittest.TestCase):
         )
         relaxed = recognizer.plan_audio_coverage(FOUR_HOURS, "full", "tracklist", 999)
         self.assertLessEqual(relaxed["max_segments"], recognizer.AUDIO_COVERAGE_MAX_SEGMENTS)
-        self.assertEqual(relaxed["max_segments"], 170)
+        self.assertEqual(relaxed["max_segments"], 113)
         self.assertLessEqual(relaxed["estimated_seconds"], recognizer.AUDIO_PHASE_TIMEOUT_SECONDS)
 
     def test_just_over_900_seconds_never_sparser_than_legacy(self) -> None:
         duration = 901.0
-        for scan, base in (("quick", 6), ("standard", 12), ("full", 18)):
+        for scan, expected in (("quick", 26), ("standard", 39), ("full", 76)):
             with self.subTest(scan=scan):
                 plan = recognizer.plan_audio_coverage(duration, scan, "tracklist")
                 self.assertTrue(plan["is_long"])
-                self.assertEqual(plan["max_segments"], base)
-                self.assertEqual(plan["segment_count"], base)
+                self.assertEqual(plan["max_segments"], expected)
+                self.assertEqual(plan["segment_count"], expected)
                 self.assertAlmostEqual(plan["segments"][0][0], 0.0)
                 self.assertAlmostEqual(plan["segments"][-1][1], duration, places=2)
 
@@ -219,7 +217,7 @@ class AudioPlanTests(unittest.TestCase):
         self.assertEqual(short["max_segments"], 12)
         long_scan = recognizer.plan_audio_coverage(FOUR_HOURS, " FULL ", "tracklist")
         self.assertEqual(long_scan["scan"], "full")
-        self.assertEqual(long_scan["segment_count"], 166)
+        self.assertEqual(long_scan["segment_count"], 113)
         single = recognizer.plan_audio_coverage(FOUR_HOURS, "quick", "single")
         self.assertEqual(single["max_segments"], 1)
         self.assertEqual(single["segment_count"], 1)
@@ -227,7 +225,7 @@ class AudioPlanTests(unittest.TestCase):
         self.assertEqual(single["segments"][0], (0.0, 12.0))
         # auto 与 tracklist 走同一套覆盖计划。
         auto = recognizer.plan_audio_coverage(FOUR_HOURS, "quick", "auto")
-        self.assertEqual(auto["segment_count"], 84)
+        self.assertEqual(auto["segment_count"], 68)
         # requested=0 视为未指定。
         self.assertEqual(recognizer.plan_audio_coverage(600, "quick", "tracklist", 0)["max_segments"], 6)
 
@@ -250,7 +248,7 @@ class AudioPlanTests(unittest.TestCase):
             full["estimated_seconds"] + recognizer.AUDIO_SCAN_MATCH_RESERVE_SECONDS,
             recognizer.AUDIO_PHASE_TIMEOUT_SECONDS,
         )
-        self.assertAlmostEqual(full["estimated_seconds"], recognizer.estimate_audio_scan_seconds(FOUR_HOURS, 166), places=6)
+        self.assertAlmostEqual(full["estimated_seconds"], recognizer.estimate_audio_scan_seconds(FOUR_HOURS, 113), places=6)
         self.assertGreaterEqual(recognizer.AUDIO_SEGMENT_BUDGET_SECONDS, 1.0)
         self.assertGreaterEqual(recognizer.AUDIO_DOWNLOAD_SECONDS_PER_MEDIA_SECOND, 94.4 / FOUR_HOURS)
         self.assertEqual(app_module.AUDIO_PHASE_SAFETY_MARGIN_SECONDS, 15.0)
@@ -276,10 +274,10 @@ class AnalyzeRequestTests(unittest.TestCase):
 class AudioJobMappingTests(unittest.IsolatedAsyncioTestCase):
     async def test_audio_job_maps_scan_and_budget_to_adaptive_plan(self) -> None:
         cases = [
-            ("quick", None, 84),
-            ("standard", None, 125),
-            ("full", None, 166),
-            ("full", 200, 170),  # API 放宽后的 200 会按 4h 音频阶段预算 clamp 到 170
+            ("quick", None, 68),
+            ("standard", None, 90),
+            ("full", None, 113),
+            ("full", 200, 113),  # API 放宽后的 200 会按 4h 音频阶段预算 clamp 到 113
             ("quick", 6, 6),  # 显式小值仍被尊重，但长视频仍走自适应/移动端扫描路径
         ]
         for idx, (scan, requested, expected_count) in enumerate(cases):
@@ -422,6 +420,7 @@ class AudioTracklistResultTests(unittest.IsolatedAsyncioTestCase):
             "failed_segments": 1,
             "stopped_early": False,
             "distinct_entries": 3,
+            "rate_limited": False,
             "songs": 2,
         })
         self.assertEqual(job["scan_segments_used"], 12)
@@ -646,6 +645,71 @@ class RecognizerRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raw["source"]["title"], "mock video")
         self.assertEqual(raw["source"]["duration"], 600.0)
         self.assertEqual(len(raw["entries"]), 1)
+
+
+class NcmFingerprintRankingTests(unittest.TestCase):
+    def test_original_song_beats_cover_mixset_and_tilde_variant(self) -> None:
+        penalty = mobile_recognizer._ncm_song_penalty
+        # 1275s：倒影~1-胡森 vs 倒影-周杰伦
+        variant = penalty("倒影~1", "胡森", duration_ms=240000, popularity=15, origin_cover_type=0)
+        original = penalty("倒影", "周杰伦", duration_ms=240000, popularity=5, origin_cover_type=0)
+        self.assertLess(original, variant)
+        # 1185s：1 小时 Bounce MixSet vs 最伟大的作品
+        mixset = penalty("《B站宝藏歌单》11.11 Bounce MixSet", "CHENYU", duration_ms=3_567_412, popularity=15, origin_cover_type=2)
+        song = penalty("最伟大的作品", "周杰伦", duration_ms=284000, popularity=5, origin_cover_type=1)
+        self.assertLess(song, mixset)
+        # 1350s：Cover/AI cover vs 原唱
+        cover = penalty("那天下雨了(Cover 史蒂芬毛er)", "史蒂芬毛er", duration_ms=240000, popularity=30, origin_cover_type=3)
+        self.assertLess(original, cover)
+        self.assertTrue(mobile_recognizer._is_ncm_throttle(405, ""))
+        self.assertTrue(mobile_recognizer._is_ncm_throttle(50000005, "操作频繁"))
+        self.assertFalse(mobile_recognizer._is_ncm_throttle(400, "参数错误"))
+
+    def test_rate_limit_error_is_a_runtime_error(self) -> None:
+        self.assertTrue(issubclass(mobile_recognizer.NcmRateLimitError, RuntimeError))
+
+
+class MobileTracklistPacingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limit_stops_scan_and_marks_result_incomplete(self) -> None:
+        progress: list[str] = []
+        calls = {"n": 0}
+        durations: list[float] = []
+
+        async def fake_resolve(target):
+            return {"duration": 700.0, "title": "mock", "owner": "up", "urls": [], "candidates": [{"url": "https://example.invalid/a.m4a"}], "thumbnail": ""}
+
+        async def fake_download(candidates, dest):
+            return {}
+
+        def fake_decode(*args, **kwargs):
+            return None
+
+        def fake_read_wav(path):
+            return b"pcm"
+
+        async def fake_match(pcm, duration_seconds, timeout=10.0):
+            calls["n"] += 1
+            durations.append(float(duration_seconds))
+            if calls["n"] == 1:
+                return [{"title": "Song A", "artist": "Artist X", "album": "", "track_id": "1", "url": "https://music.163.com/song?id=1", "source": "ncm"}]
+            raise mobile_recognizer.NcmRateLimitError("网易云音频指纹接口限流（操作频繁）")
+
+        with mock.patch.object(mobile_recognizer, "_resolve_audio", side_effect=fake_resolve), \
+             mock.patch.object(mobile_recognizer, "_download_audio", side_effect=fake_download), \
+             mock.patch.object(mobile_recognizer, "_decode_window", side_effect=fake_decode), \
+             mock.patch.object(mobile_recognizer, "_read_wav_8k", side_effect=fake_read_wav), \
+             mock.patch.object(mobile_recognizer, "_ncm_fingerprint_match", side_effect=fake_match):
+            raw = await mobile_recognizer.recognize_tracklist(
+                "BVtest", max_segments=6, step_seconds=120.0, window_seconds=15.0, on_progress=progress.append,
+            )
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(durations, [15.0, 15.0])
+        self.assertTrue(raw["rate_limited"])
+        self.assertEqual(raw["scanned_segments"], 2)
+        self.assertEqual(raw["failed_segments"], 1)
+        self.assertEqual(raw["hit_segments"], 1)
+        self.assertEqual(len(raw["entries"]), 1)
+        self.assertTrue(any("限流" in msg for msg in progress), progress)
 
 
 if __name__ == "__main__":

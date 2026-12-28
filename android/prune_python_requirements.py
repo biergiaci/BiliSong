@@ -36,6 +36,14 @@ _DROP_NUMPY_PREFIXES = (
     "numpy/core/include/",
 )
 
+# numpy.core._add_newdocs registers docstrings on numpy.core._multiarray_tests
+# at import time, which imports this extension module even when no test is run.
+# Dropping it makes `import numpy` fail on Android with
+# "No module named 'numpy.core._multiarray_tests'".
+_KEEP_RUNTIME_TEST_MODULES = (
+    "numpy/core/_multiarray_tests",
+)
+
 
 def should_drop(name: str) -> bool:
     parts = name.split("/")
@@ -49,6 +57,8 @@ def should_drop(name: str) -> bool:
     if name.endswith(_DROP_EXTENSIONS):
         return True
     if name.endswith(".so") and "_tests" in base:
+        if any(name.startswith(prefix) for prefix in _KEEP_RUNTIME_TEST_MODULES):
+            return False
         return True
     return False
 

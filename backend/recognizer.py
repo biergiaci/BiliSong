@@ -18,27 +18,39 @@ from typing import Any, Callable
 # 2026-12-28 实测 BV1sWDeBaEkH（14784 秒 R&B 合集，DASH 音频约 383MB）：
 #   - 整段音频下载约 94 秒（约 0.0064 秒/视频秒）；
 #   - 单段 ffmpeg 解码 0.09–0.24 秒、指纹编码 0.05–0.09 秒、
-#     网易云指纹请求 0.41–0.57 秒，加 0.25 秒节流约 0.8–0.95 秒/段。
+#     网易云指纹请求 0.41–0.57 秒，加全局约 1 秒节流约 1.5–1.8 秒/段。
 # 预算常量在实测值上留出约 35% 余量，用于在长视频上自动限制段数。
 # 音频阶段硬上限 AUDIO_PHASE_TIMEOUT_SECONDS=390s 包含：
 #   - 扫描器时间预算 390-15=375s（15s 安全余量用于已开始的单段超时/收尾）；
 #   - 其中再为多平台候选匹配预留 AUDIO_SCAN_MATCH_RESERVE_SECONDS=45s。
 # 任务总超时 JOB_TIMEOUT_SECONDS=480s，扫描结束后仍有约 90s 余量，避免任务被外层硬截断。
 AUDIO_SCAN_SEGMENTS: dict[str, int] = {"quick": 6, "standard": 12, "full": 18}
+# 长视频（>900 秒）不再稀疏抽样：旧版 180/120/90 秒目标间隔在 20 多分钟的
+# 盘点/合集视频里只取 9~18 段，实测 BV1j7k1z2EJC（1433 秒）只命中 6 首。
+# 新目标是每 36/24/12 秒取一个 12 秒窗口（quick/standard/full），full 覆盖全片；
+# 实际段数仍受音频阶段预算与 200 段硬上限约束。
 AUDIO_LONG_TARGET_INTERVALS: dict[str, float] = {
-    "quick": 180.0,
-    "standard": 120.0,
-    "full": 90.0,
+    "quick": 36.0,
+    "standard": 24.0,
+    "full": 12.0,
+}
+# 不同扫描强度允许使用长视频音频阶段预算的比例，避免 4 小时视频三档都顶到上限。
+AUDIO_LONG_SCAN_BUDGET_WEIGHTS: dict[str, float] = {
+    "quick": 0.6,
+    "standard": 0.8,
+    "full": 1.0,
 }
 AUDIO_COVERAGE_LONG_DURATION_SECONDS = 900.0
 AUDIO_COVERAGE_MAX_SEGMENTS = 200
 AUDIO_COVERAGE_WINDOW_SECONDS = 12.0
-AUDIO_FINGERPRINT_WINDOW_SECONDS = 9.0
+AUDIO_FINGERPRINT_WINDOW_SECONDS = 12.0
 AUDIO_COVERAGE_TAIL_SECONDS = 12.0
 AUDIO_PHASE_TIMEOUT_SECONDS = 390.0
 AUDIO_SCAN_SAFETY_MARGIN_SECONDS = 15.0
 AUDIO_SCAN_MATCH_RESERVE_SECONDS = 45.0
-AUDIO_SEGMENT_BUDGET_SECONDS = 1.2
+# 单段耗时（含解码、指纹编码、网易云请求）实测约 1.0~1.6 秒，并含约 1 秒
+# 的全局请求节流间隔，这里按 1.8 秒做保守预算。
+AUDIO_SEGMENT_BUDGET_SECONDS = 1.8
 AUDIO_DOWNLOAD_SECONDS_PER_MEDIA_SECOND = 0.0085
 AUDIO_MIN_DOWNLOAD_BUDGET_SECONDS = 10.0
 
@@ -72,7 +84,7 @@ def _coverage_windows(
     return windows
 
 
-def _affordable_long_segments(duration: float) -> int:
+def _affordable_long_segments(duration: float, scan_key: str = "full") -> int:
     download = max(
         AUDIO_MIN_DOWNLOAD_BUDGET_SECONDS,
         duration * AUDIO_DOWNLOAD_SECONDS_PER_MEDIA_SECOND,
@@ -84,7 +96,8 @@ def _affordable_long_segments(duration: float) -> int:
         - AUDIO_SCAN_MATCH_RESERVE_SECONDS
         - download,
     )
-    return max(1, int(available / AUDIO_SEGMENT_BUDGET_SECONDS + 1e-9))
+    weight = AUDIO_LONG_SCAN_BUDGET_WEIGHTS.get(scan_key, 1.0)
+    return max(1, int(available * weight / AUDIO_SEGMENT_BUDGET_SECONDS + 1e-9))
 
 
 def plan_audio_coverage(
@@ -97,9 +110,11 @@ def plan_audio_coverage(
 
     短/中视频（duration <= 900 秒）保持原有 quick/standard/full = 6/12/18 上限与
     ``max(35, (duration-12)/(total-1))`` 步长，不改变既有体验。
-    长视频（>900 秒，且非 single 策略）按 scan 目标间隔（quick=180s、
-    standard=120s、full=90s）提高段数，并受 ``AUDIO_COVERAGE_MAX_SEGMENTS``
-    与音频阶段耗时预算双重上限约束；4 小时视频分别约为 84 / 125 / 166 段。
+    长视频（>900 秒，且非 single 策略）按 scan 目标间隔（quick=36s、
+    standard=24s、full=12s）提高段数，并受 ``AUDIO_COVERAGE_MAX_SEGMENTS``
+    与音频阶段耗时预算双重上限约束；4 小时视频分别约为 68 / 90 / 113 段。
+    长视频不再保留短/中视频的 35 秒步长下限，full 在常见 20~40 分钟视频上
+    可以每 12 秒连续取窗覆盖全片。
 
     ``requested_max_segments`` 是显式传入的段数上限（API 的 max_segments）：
     短/中视频沿用 1..18 clamp；长视频允许放宽到预算允许的段数（最多 200）。
@@ -144,7 +159,7 @@ def plan_audio_coverage(
                 1,
                 min(
                     AUDIO_COVERAGE_MAX_SEGMENTS,
-                    _affordable_long_segments(duration),
+                    _affordable_long_segments(duration, scan_key),
                 ),
             )
             if requested is not None:
@@ -157,7 +172,9 @@ def plan_audio_coverage(
                 max_segments = max(base_segments, target_count)
                 max_segments = max(1, min(max_segments, safe_cap))
         if max_segments > 1 and duration > AUDIO_COVERAGE_TAIL_SECONDS:
-            step = max(35.0, span / (max_segments - 1))
+            raw_step = span / (max_segments - 1)
+            # 短/中视频保持旧步长下限；长视频去掉 35 秒下限才能真正加密覆盖。
+            step = raw_step if is_long else max(35.0, raw_step)
         else:
             step = 35.0
         segments = _coverage_windows(duration, step, window, max_segments)

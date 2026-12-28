@@ -557,7 +557,7 @@ def _fake_async_client_class(transport: _FixtureApiTransport):
 class LongVideoAudioPlanTests(unittest.TestCase):
     """4:06:24 长视频的纯函数采样计划：quick/standard/full 都应从 0s 铺到片尾。"""
 
-    TARGET_INTERVALS = {"quick": 180.0, "standard": 120.0, "full": 90.0}
+    TARGET_INTERVALS = {"quick": 36.0, "standard": 24.0, "full": 12.0}
 
     def test_long_video_plans_cover_whole_duration_in_all_scans(self) -> None:
         counts: dict[str, int] = {}
@@ -580,15 +580,19 @@ class LongVideoAudioPlanTests(unittest.TestCase):
                     self.assertLess(start, end)
                     self.assertGreaterEqual(start, 0.0)
                     self.assertLessEqual(end, float(EXPECTED_DURATION))
-                    self.assertLessEqual(end - start, float(plan["window_seconds"]))
+                    self.assertLessEqual(end - start, float(plan["window_seconds"]) + 1e-6)
                 max_start_gap = max(
                     (segments[i + 1][0] - segments[i][0] for i in range(len(segments) - 1)),
                     default=0.0,
                 )
+                # 4 小时视频受音频阶段耗时预算限制，实际步长可能大于目标间隔；
+                # 无论是否触顶，窗口起点间隔都不能超过计划步长（含 0.01s 取整误差）。
                 self.assertLessEqual(
-                    max_start_gap, target_interval + 0.05,
-                    f"{scan} 最大采样间隔 {max_start_gap:.2f}s 超过目标上限 {target_interval}s",
+                    max_start_gap, float(plan["step_seconds"]) + 0.05,
+                    f"{scan} 最大采样间隔 {max_start_gap:.2f}s 超过计划步长 {plan['step_seconds']}s",
                 )
+                if float(plan["step_seconds"]) <= target_interval + 1e-6:
+                    self.assertLessEqual(max_start_gap, target_interval + 0.05)
                 counts[scan] = len(segments)
 
         # 密度应随抽样档位递增，且不超过硬上限 200。

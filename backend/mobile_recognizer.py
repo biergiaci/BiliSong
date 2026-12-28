@@ -32,6 +32,29 @@ LEGAL_NCM_DURATIONS: tuple[int, ...] = (2, 3, 4, 6, 9, 12, 15)
 _NCM_VERSION = b"hyai_1.2.0_client_1.0.0"
 _NCM_AES_KEY = b"4B97221F27F02907"
 _NCM_ENDPOINT = "https://interface.music.163.com/api/music/audio/match"
+_NCM_MIN_REQUEST_GAP_SECONDS = 1.0
+_NCM_THROTTLE_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
+_NCM_MAX_SONG_DURATION_MS = 20 * 60 * 1000
+_NCM_VARIANT_MARKERS: tuple[str, ...] = (
+    "cover",
+    "翻唱",
+    "remix",
+    "混音",
+    "dj版",
+    "伴奏",
+    "纯音乐",
+    "变速",
+    "mashup",
+    "mixset",
+    "bounce set",
+    "串烧",
+    "歌单",
+    "合集",
+    "推荐",
+    "精选",
+    "梗指南",
+)
+_NCM_ORIGIN_COVER_PENALTIES: dict[int, float] = {0: 0.4, 1: 0.0, 2: 1.0, 3: 1.6}
 _NCM_SAMPLE_RATE = 8000
 _FFT_SIZE = 2048
 _HOP_SIZE = 160
@@ -493,6 +516,100 @@ async def _download_audio(candidates: list[Any], dest: Path) -> dict[str, Any]:
     raise RuntimeError("下载音频失败：" + "；".join(dict.fromkeys(errors)))
 
 
+class NcmRateLimitError(RuntimeError):
+    """网易云音频指纹接口触发临时限流。"""
+
+
+_NCM_REQUEST_LOCK: asyncio.Lock | None = None
+_NCM_REQUEST_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
+_NCM_LAST_REQUEST_FINISHED_AT = 0.0
+
+
+def _ncm_request_lock() -> asyncio.Lock:
+    """取当前事件循环对应的请求锁；切换测试事件循环时自动重建。"""
+    global _NCM_REQUEST_LOCK, _NCM_REQUEST_LOCK_LOOP, _NCM_LAST_REQUEST_FINISHED_AT
+    loop = asyncio.get_running_loop()
+    if _NCM_REQUEST_LOCK is None or _NCM_REQUEST_LOCK_LOOP is not loop:
+        _NCM_REQUEST_LOCK = asyncio.Lock()
+        _NCM_REQUEST_LOCK_LOOP = loop
+        _NCM_LAST_REQUEST_FINISHED_AT = 0.0
+    return _NCM_REQUEST_LOCK
+
+
+async def _ncm_post_paced(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    data: dict[str, str],
+    headers: dict[str, str],
+) -> httpx.Response:
+    """串行化并限制网易云指纹请求频率：任意两次请求之间至少空闲 1 秒。
+
+    实测 0.3 秒间隔连续请求约 60 次后会被网易云限流数分钟；按 1 秒空闲节流后
+    连续 96 个窗口零错误。所有指纹请求（单曲、多段、不同任务）共用同一节奏。
+    """
+    global _NCM_LAST_REQUEST_FINISHED_AT
+    lock = _ncm_request_lock()
+    async with lock:
+        loop = asyncio.get_running_loop()
+        wait = _NCM_LAST_REQUEST_FINISHED_AT + _NCM_MIN_REQUEST_GAP_SECONDS - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            return await client.post(url, data=data, headers=headers)
+        finally:
+            _NCM_LAST_REQUEST_FINISHED_AT = loop.time()
+
+
+def _ncm_song_penalty(
+    title: str,
+    artist: str,
+    *,
+    duration_ms: Any = None,
+    popularity: Any = None,
+    origin_cover_type: Any = None,
+) -> float:
+    """给网易云返回的候选曲目打“越可能是原曲/主版本越低”的惩罚分。
+
+    指纹接口会把翻唱、AI 翻唱、DJ 混音甚至一小时串烧排在原曲前面；
+    直接取第一条会导致搜索词写成翻唱歌手，进而在 QQ/酷狗找不到原曲。
+    """
+    penalty = 0.0
+    try:
+        song_duration = float(duration_ms)
+    except (TypeError, ValueError):
+        song_duration = 0.0
+    if song_duration > _NCM_MAX_SONG_DURATION_MS:
+        # 超过 20 分钟的“单曲”通常是串烧/MixSet，不能当作识别出的歌曲。
+        penalty += 5.0
+    lower = f"{title} {artist}".casefold()
+    if any(marker in lower for marker in _NCM_VARIANT_MARKERS):
+        penalty += 1.0
+    if "~" in title or "～" in title:
+        penalty += 0.35
+    try:
+        cover_type = int(origin_cover_type) if origin_cover_type is not None else 0
+    except (TypeError, ValueError):
+        cover_type = 0
+    penalty += _NCM_ORIGIN_COVER_PENALTIES.get(cover_type, 0.4)
+    try:
+        pop = float(popularity)
+    except (TypeError, ValueError):
+        pop = 0.0
+    pop = max(0.0, min(100.0, pop))
+    penalty += (100.0 - pop) * 0.003
+    return penalty
+
+
+def _is_ncm_throttle(code: Any, detail: str) -> bool:
+    text = str(detail or "")
+    return (
+        "操作频繁" in text
+        or "频繁" in text
+        or str(code) in ("405", "-462", "50000005")
+    )
+
+
 async def _ncm_fingerprint_match(pcm_8k: np.ndarray, duration_seconds: float, timeout: float = 20.0) -> list[dict[str, Any]]:
     actual = pcm_8k.size / float(_NCM_SAMPLE_RATE)
     form_duration, target_dur = choose_legal_duration(actual)
@@ -518,17 +635,40 @@ async def _ncm_fingerprint_match(pcm_8k: np.ndarray, duration_seconds: float, ti
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         ),
     }
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-        resp = await client.post(_NCM_ENDPOINT, data=params, headers=headers)
+    payload: dict[str, Any] = {}
+    for attempt in range(len(_NCM_THROTTLE_RETRY_DELAYS) + 1):
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            resp = await _ncm_post_paced(
+                client,
+                _NCM_ENDPOINT,
+                data=params,
+                headers=headers,
+            )
         resp.raise_for_status()
         payload = resp.json()
+        code = payload.get("code")
+        if code in (None, 0, 200):
+            break
+        detail = payload.get("message") or payload.get("msg") or f"返回码 {code}"
+        if _is_ncm_throttle(code, detail):
+            if attempt < len(_NCM_THROTTLE_RETRY_DELAYS):
+                await asyncio.sleep(_NCM_THROTTLE_RETRY_DELAYS[attempt])
+                continue
+            raise NcmRateLimitError(
+                f"网易云音频指纹接口限流（{detail}），请稍后重试或降低抽样强度"
+            )
+        raise RuntimeError(f"网易云音频指纹接口异常：{detail}")
     code = payload.get("code")
     if code not in (None, 0, 200):
         detail = payload.get("message") or payload.get("msg") or f"返回码 {code}"
+        if _is_ncm_throttle(code, detail):
+            raise NcmRateLimitError(
+                f"网易云音频指纹接口限流（{detail}），请稍后重试或降低抽样强度"
+            )
         raise RuntimeError(f"网易云音频指纹接口异常：{detail}")
     results = (payload.get("data") or {}).get("result") or []
-    hits: list[dict[str, Any]] = []
-    for item in results:
+    ranked: list[tuple[float, int, dict[str, Any]]] = []
+    for index, item in enumerate(results):
         song = item.get("song") or {}
         title = (song.get("name") or "").strip()
         if not title:
@@ -545,16 +685,29 @@ async def _ncm_fingerprint_match(pcm_8k: np.ndarray, duration_seconds: float, ti
             artist = ""
         album = (song.get("album") or {}).get("name") or ""
         song_id = song.get("id")
-        hits.append(
-            {
+        penalty = _ncm_song_penalty(
+            title,
+            artist,
+            duration_ms=song.get("duration"),
+            popularity=song.get("popularity"),
+            origin_cover_type=song.get("originCoverType"),
+        )
+        ranked.append(
+            (
+                penalty + index * 0.0001,
+                index,
+                {
                 "title": title,
                 "artist": artist,
                 "album": album,
                 "track_id": str(song_id) if song_id is not None else None,
                 "url": f"https://music.163.com/#/song?id={song_id}" if song_id else None,
                 "source": "ncm",
-            }
+                },
+            )
         )
+    ranked.sort(key=lambda row: (row[0], row[1]))
+    hits: list[dict[str, Any]] = [row[2] for row in ranked]
     return hits
 
 
@@ -691,6 +844,7 @@ async def recognize_tracklist(
             "scanned_segments": 0,
             "hit_segments": 0,
             "stopped_early": False,
+            "rate_limited": False,
             "segment_errors": [],
         }
     data_dir = Path(os.environ.get("BILISONG_DATA") or (ROOT / "data"))
@@ -699,6 +853,7 @@ async def recognize_tracklist(
     hit_segments = 0
     scanned_segments = 0
     stopped_early = False
+    rate_limited = False
     segment_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="bilisong_audio_", dir=str(data_dir)) as td:
         work = Path(td)
@@ -716,11 +871,21 @@ async def recognize_tracklist(
                 on_progress(f"扫描分段 [{i + 1}/{len(segments)}] {seg_s:.1f}s–{seg_e:.1f}s ...")
             scanned_segments += 1
             wav_path = work / f"seg_{i:03d}.wav"
-            dur = min(9.0, seg_e - seg_s)
+            # 网易云指纹支持 2/3/4/6/9/12/15 秒档位；用满窗口时长比只看前 9 秒
+            # 能覆盖更多主歌/副歌，也避免 12 秒窗口尾部 3 秒被白白丢掉。
+            dur = min(15.0, seg_e - seg_s)
             try:
                 await asyncio.to_thread(_decode_window, audio_path, wav_path, seg_s, dur)
                 pcm = _read_wav_8k(wav_path)
                 hits = await _ncm_fingerprint_match(pcm, dur, timeout=10.0)
+            except NcmRateLimitError as exc:
+                failed_segments += 1
+                rate_limited = True
+                segment_errors.append(f"{seg_s:.0f}s {_short_exc(exc)}")
+                if on_progress:
+                    on_progress(f"分段 [{i + 1}/{len(segments)}] 网易云指纹限流，提前结束扫描：{_short_exc(exc)}")
+                hits = []
+                break
             except Exception as exc:  # noqa: BLE001
                 failed_segments += 1
                 segment_errors.append(f"{seg_s:.0f}s {_short_exc(exc)}")
@@ -741,7 +906,7 @@ async def recognize_tracklist(
                         "confidence": "single_hit",
                     }
                 )
-            await asyncio.sleep(0.25)
+            # 请求节奏由 _ncm_post_paced 统一控制（两次请求之间至少空闲 1 秒）。
     if segments and scanned_segments > 0 and failed_segments >= scanned_segments:
         raise RuntimeError("音频扫描失败：所有分段的解码或指纹都失败（" + "；".join(segment_errors[:3]) + "）")
     merged: list[dict[str, Any]] = []
@@ -763,5 +928,6 @@ async def recognize_tracklist(
         "scanned_segments": scanned_segments,
         "hit_segments": hit_segments,
         "stopped_early": stopped_early,
+        "rate_limited": rate_limited,
         "segment_errors": segment_errors,
     }

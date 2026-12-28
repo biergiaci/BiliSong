@@ -58,7 +58,7 @@ from backend.recognizer import (
 )
 
 APP_NAME = "B站听歌收藏助手"
-APP_VERSION = "2.5.6"
+APP_VERSION = "2.5.7"
 MOBILE_KEY_FILE = DATA_DIR / "mobile_access.txt"
 MOBILE_COOKIE_NAME = "bilisong_key"
 MOBILE_HEADER_NAME = "X-BiliSong-Key"
@@ -741,6 +741,7 @@ async def build_audio_tracklist_results(
     planned_segments = max(1, int(plan.get("segment_count") or total))
     step_seconds = float(plan.get("step_seconds") or 35.0)
     window_seconds = float(plan.get("window_seconds") or AUDIO_COVERAGE_WINDOW_SECONDS)
+    fingerprint_seconds = float(plan.get("fingerprint_window_seconds") or 12.0)
 
     def on_progress(msg: str) -> None:
         if not msg:
@@ -755,7 +756,7 @@ async def build_audio_tracklist_results(
     update_job(
         job_id,
         stage="recognizing",
-        message=f"正在下载音频并全片抽样识别（计划 {planned_segments} 段，约每 {step_seconds / 60:.1f} 分钟取一段，每段约 9 秒）…",
+        message=f"正在下载音频并全片抽样识别（计划 {planned_segments} 段，约每 {step_seconds:.0f} 秒取一段，每段约 {fingerprint_seconds:.0f} 秒）…",
         progress=15,
         scan_segments_used=planned_segments,
     )
@@ -776,6 +777,7 @@ async def build_audio_tracklist_results(
     has_segment_stats = bool(raw_total_segments) and raw.get("hit_segments") is not None
     hit_segments = int(raw.get("hit_segments") or 0) if has_segment_stats else None
     stopped_early = bool(raw.get("stopped_early"))
+    rate_limited = bool(raw.get("rate_limited"))
 
     def add_warning(note: str) -> None:
         if job_id not in JOBS or not note:
@@ -786,6 +788,8 @@ async def build_audio_tracklist_results(
 
     if failed_segments:
         add_warning(f"音频抽样有 {failed_segments}/{max(1, total_segments)} 段解码或指纹失败，可能漏歌；可重试或改用文字歌单。")
+    if rate_limited:
+        add_warning("网易云音频指纹触发临时限流，扫描已提前结束，结果可能不完整；请稍后再试或降低抽样强度。")
 
     # 合并重复出现的同一首歌（按 标题+歌手），保留第一次出现的时间和出现次数
     merged: dict[str, dict[str, Any]] = {}
@@ -825,6 +829,11 @@ async def build_audio_tracklist_results(
                 f"音频阶段达到时间上限，已扫描 {scanned_segments}/{total_segments} 段"
                 f"（命中 {hit_segments} 段），结果可能不完整；可重试或改用更轻的抽样强度。"
             )
+        elif rate_limited:
+            add_warning(
+                f"音频扫描因限流提前结束，已扫描 {scanned_segments}/{total_segments} 段"
+                f"（命中 {hit_segments} 段），结果可能不完整；请稍后重试。"
+            )
         elif unhit > 0 and (
             duration > AUDIO_COVERAGE_LONG_DURATION_SECONDS
             or unhit >= max(2, int(total_segments * 0.25))
@@ -843,6 +852,7 @@ async def build_audio_tracklist_results(
             "hit_segments": hit_segments,
             "failed_segments": failed_segments,
             "stopped_early": stopped_early,
+            "rate_limited": rate_limited,
             "distinct_entries": len(entries),
             "songs": len(items),
         },
@@ -1142,10 +1152,18 @@ async def _execute_job(job_id: str, started: float) -> None:
                     "音频仅在文字歌单为空时作为兜底；本次按全片均匀抽样，可能漏歌或把不同版本识别成同一首。"
                 ]
                 if plan.get("is_long"):
+                    fingerprint_seconds = float(plan.get("fingerprint_window_seconds") or 12.0)
+                    scan_key = str(plan.get("scan") or "quick")
+                    if scan_key == "quick":
+                        retry_hint = "可改用“标准”或“细致”抽样，或粘贴文字歌单"
+                    elif scan_key == "standard":
+                        retry_hint = "可改用“细致”抽样，或粘贴文字歌单"
+                    else:
+                        retry_hint = "可重试、增多识别次数，或粘贴文字歌单"
                     audio_warnings.append(
                         f"长视频已自适应抽样 {plan['segment_count']} 段"
-                        f"（约每 {float(plan['step_seconds']) / 60:.1f} 分钟取一段、每段约 9 秒）；"
-                        "若仍有漏歌，可改用“标准”或“完整”抽样，或粘贴文字歌单。"
+                        f"（约每 {float(plan['step_seconds']):.0f} 秒取一段、每段约 {fingerprint_seconds:.0f} 秒）；"
+                        f"若仍有漏歌，{retry_hint}。"
                     )
                 elif duration > 0 and max_segments < 18:
                     audio_warnings.append(
