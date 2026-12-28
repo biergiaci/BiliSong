@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_bg">#0B0D17</color>
+    <color name="brand_panel">#151A2E</color>
+    <color name="brand_panel_2">#1B213B</color>
+    <color name="brand_line">#2A3355</color>
+    <color name="brand_text">#F2F4FF</color>
+    <color name="brand_muted">#929BB8</color>
+    <color name="brand_muted_2">#6E7795</color>
+    <color name="brand_accent">#FF5F7E</color>
+    <color name="brand_accent_2">#FFB454</color>
+    <color name="brand_warn">#FFC166</color>
+    <color name="brand_danger">#FF6B6B</color>
+</resources>

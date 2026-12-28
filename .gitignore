@@ -1,0 +1,36 @@
+# Python / local runtime
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Local data: login cookies, history, logs, access codes, download mirrors
+data/
+
+# Android local configuration and signing secrets
+android/local.properties
+android/keystore.properties
+android/signing/
+android/.gradle/
+android/build/
+android/app/build/
+android/dist/
+android/app/src/main/python/app.py
+android/app/src/main/python/backend/
+android/app/src/main/python/static/
+android/app/src/main/python/__pycache__/
+static/download/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Temporary files
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

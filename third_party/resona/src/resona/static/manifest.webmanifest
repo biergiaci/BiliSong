@@ -1,0 +1,9 @@
+{
+  "name": "知音 · Resona",
+  "short_name": "Resona",
+  "description": "知音 (Resona) — Waveform-verified audio & video music identifier",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f6f8",
+  "theme_color": "#007aff"
+}

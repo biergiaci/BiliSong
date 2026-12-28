@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0d17" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="听歌收藏" />
+  <meta name="format-detection" content="telephone=no" />
+  <title>B站听歌收藏助手 · 独立版</title>
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="/static/icon-192.png" />
+  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/mobile.css" />
+  <script src="/static/app.js" defer></script>
+</head>
+<body class="mobile-app">
+  <div class="bg-glow bg-glow-a"></div>
+  <div class="bg-glow bg-glow-b"></div>
+
+  <header class="m-header">
+    <div class="brand">
+      <span class="logo">♪</span>
+      <div class="brand-text">
+        <b>B站听歌收藏</b>
+        <span>独立版</span>
+      </div>
+    </div>
+    <button class="account-btn" id="accountBtn" title="音乐账号">
+      <span class="account-dot" id="accountDot"></span>
+      <span id="accountText">连接音乐账号</span>
+    </button>
+  </header>
+
+  <main>
+    <!-- 识歌 -->
+    <section class="tab-panel active" id="tab-recognize">
+      <div class="m-hero">
+        <span class="eyebrow">复制 BV 号，剩下的交给它</span>
+        <h1>听见好歌，<br /><em>一键收进歌单</em></h1>
+        <p>粘贴 B 站视频链接、BV 号或分享文案，找到歌名和歌手，再存进网易云音乐、QQ 音乐或酷狗概念版。</p>
+      </div>
+
+      <div class="search-card m-search-card">
+        <div class="search-card-head">
+          <span class="mini-vinyl"></span>
+          <b>今天想收藏哪支视频？</b>
+        </div>
+        <textarea id="bvInput" rows="3" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="粘贴 BV 号或视频链接&#10;例如：BV1wZG8zuETq"></textarea>
+        <div class="m-seg-row">
+          <div class="seg" id="modeSeg" role="group" aria-label="识别方式">
+            <button class="active" data-mode="smart">智能</button>
+            <button data-mode="text">文字歌单</button>
+            <button data-mode="audio">音频识别</button>
+          </div>
+        </div>
+        <div class="m-actions">
+          <button class="btn subtle" id="pasteBtn" title="从剪贴板读取">粘贴</button>
+          <button class="btn primary" id="startBtn" disabled>开始识歌 <span>→</span></button>
+        </div>
+        <div class="hint" id="modeHint">智能模式：优先解析歌单文字并同时匹配三个平台；没有文字才用少量音频抽样兜底。</div>
+        <div class="match-platforms" role="group" aria-label="匹配平台">
+          <span>匹配平台</span>
+          <label><input type="checkbox" data-match-platform="netease" checked /> 网易云音乐</label>
+          <label><input type="checkbox" data-match-platform="qq" checked /> QQ 音乐</label>
+          <label><input type="checkbox" data-match-platform="kugou" checked /> 酷狗概念版</label>
+        </div>
+
+        <details class="advanced" id="advancedBox">
+          <summary>音频识别选项（可选）</summary>
+          <div class="adv-grid">
+            <label>扫描强度
+              <select id="scanSelect">
+                <option value="quick" selected>快速抽样 · 最多 6 段（全片均匀取点）</option>
+                <option value="standard">标准抽样 · 最多 12 段（全片均匀取点）</option>
+                <option value="full">细致抽样 · 最多 18 段（全片均匀取点）</option>
+              </select>
+            </label>
+            <label>识别策略
+              <select id="strategySelect">
+                <option value="auto" selected>自动（短曲单曲识别，长视频仅做少量音频兜底）</option>
+                <option value="single">单曲识别（整段只找一首）</option>
+                <option value="tracklist">多段均匀抽样（按时间分段，不做密集扫描）</option>
+              </select>
+            </label>
+          </div>
+          <div class="adv-note">默认先走文字歌单，通常几秒即可；音频只作兜底，最多均匀抽样 18 段，可随时取消，卡住超时会自动停止。</div>
+        </details>
+
+        <div class="search-card-foot">
+          <span>没有 BV 号，只有评论区的歌单文字？</span>
+          <button class="link-btn" id="openTextBtn">手动粘贴歌单文字 →</button>
+        </div>
+      </div>
+
+      <div id="jobArea"></div>
+      <div id="resultArea"></div>
+
+      <div class="m-steps">
+        <div class="m-step"><b>01</b><span>粘贴 BV 号、链接或分享文案</span></div>
+        <div class="m-step"><b>02</b><span>核对歌名，可换候选或搜其他版本</span></div>
+        <div class="m-step"><b>03</b><span>登录账号，一键保存到三个平台歌单</span></div>
+      </div>
+
+      <div class="m-footer">
+        <span>B站听歌收藏助手 · 独立版</span>
+        <span>识歌与歌单操作都在本机完成，无需电脑配对或同一局域网。</span>
+      </div>
+    </section>
+
+    <!-- 最近记录 -->
+    <section class="tab-panel" id="tab-history">
+      <div class="page-head">
+        <div>
+          <span class="eyebrow">最近识别过的视频</span>
+          <h2>最近记录</h2>
+          <p>点开一条记录，可以继续换候选和保存歌单。</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn subtle" id="refreshHistoryBtn">刷新</button>
+        </div>
+      </div>
+      <div class="filter-tabs" role="group" aria-label="按平台筛选历史记录">
+        <button class="active" data-action="history-filter" data-history-filter="all">全部</button>
+        <button data-action="history-filter" data-history-filter="netease">网易云音乐</button>
+        <button data-action="history-filter" data-history-filter="qq">QQ 音乐</button>
+        <button data-action="history-filter" data-history-filter="kugou">酷狗概念版</button>
+      </div>
+      <div id="historyArea"></div>
+    </section>
+
+  </main>
+
+  <nav class="m-bottom-nav" aria-label="主导航">
+    <button class="tab active" data-tab="recognize"><span class="m-nav-ico">♪</span><span>识歌</span></button>
+    <button class="tab" data-tab="history"><span class="m-nav-ico">◷</span><span>记录</span></button>
+  </nav>
+
+  <!-- 登录弹窗 -->
+  <div class="modal-backdrop" id="loginModal" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+      <button class="modal-close" data-close="loginModal">×</button>
+      <h3 id="loginTitle">连接音乐账号</h3>
+      <div class="modal-tabs" id="loginPlatformTabs">
+        <button class="active" data-login-platform="netease">网易云音乐</button>
+        <button data-login-platform="qq">QQ 音乐</button>
+        <button data-login-platform="kugou">酷狗概念版</button>
+      </div>
+      <div id="loginLoggedIn" class="login-logged" hidden>
+        <img id="loginAvatar" alt="" />
+        <div><b id="loginNickname"></b><span>已连接，可把歌曲写入你的歌单</span></div>
+        <button class="btn subtle small" id="logoutBtn">退出登录</button>
+      </div>
+      <div id="loginFlow">
+        <div class="modal-tabs" id="loginTabs">
+          <button class="active" data-login-tab="qr">App 扫码</button>
+          <button data-login-tab="cookie">Cookie 登录</button>
+        </div>
+        <div class="login-pane" id="loginPaneQr">
+          <div class="qr-box">
+            <img id="qrImg" alt="登录二维码" />
+            <div class="qr-wait" id="qrWait">正在生成二维码…</div>
+          </div>
+          <p class="qr-status" id="qrStatus">使用网易云音乐 App 扫码登录</p>
+          <button class="btn subtle small" id="refreshQrBtn">刷新二维码</button>
+        </div>
+        <div class="login-pane" id="loginPaneCookie" hidden>
+          <label class="field-label" for="cookieInput">粘贴浏览器里网易云的 Cookie（至少包含 MUSIC_U）</label>
+          <textarea id="cookieInput" rows="4" spellcheck="false" placeholder="MUSIC_U=xxxxx; __csrf=xxxxx; ..."></textarea>
+          <button class="btn primary small" id="cookieLoginBtn">用 Cookie 登录</button>
+          <p class="tiny-note">Cookie 只保存在本机应用数据目录，不会上传。</p>
+        </div>
+        <p class="modal-error" id="loginError"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- 保存到音乐歌单弹窗 -->
+  <div class="modal-backdrop" id="saveModal" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="saveTitle">
+      <button class="modal-close" data-close="saveModal">×</button>
+      <h3 id="saveTitle">保存到音乐歌单</h3>
+      <div id="saveBody">
+        <div class="modal-tabs" id="savePlatformTabs">
+          <button class="active" data-save-platform="netease">网易云音乐</button>
+          <button data-save-platform="qq">QQ 音乐</button>
+          <button data-save-platform="kugou">酷狗概念版</button>
+        </div>
+        <p class="save-count" id="saveCount"></p>
+        <div id="saveLoginHint" class="notice" hidden>
+          <span id="saveLoginHintText">需要先连接音乐账号。</span>
+          <button class="btn primary small" id="saveOpenLoginBtn">去连接</button>
+        </div>
+        <div id="saveForm">
+          <label class="radio-line">
+            <input type="radio" name="saveTarget" value="new" checked />
+            <span>新建歌单</span>
+          </label>
+          <input class="text-input" id="newPlaylistName" maxlength="40" placeholder="给新歌单起个名字" />
+          <label class="radio-line">
+            <input type="radio" name="saveTarget" value="existing" />
+            <span>加入已有歌单</span>
+          </label>
+          <select class="text-input" id="existingPlaylist" disabled>
+            <option value="">连接账号后加载歌单…</option>
+          </select>
+          <p class="tiny-note" id="saveCoverNote">新歌单会优先按 B 站视频封面设置封面（失败不影响创建）。</p>
+        </div>
+        <p class="modal-error" id="saveError"></p>
+        <div class="modal-actions">
+          <button class="btn subtle" data-close="saveModal">取消</button>
+          <button class="btn primary" id="saveConfirmBtn">保存</button>
+        </div>
+        <div class="save-success" id="saveSuccess" hidden>
+          <div class="success-mark">✓</div>
+          <b id="saveSuccessText"></b>
+          <a id="savePlaylistLink" target="_blank" rel="noopener">打开歌单 ↗</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 搜索其他版本弹窗 -->
+  <div class="modal-backdrop" id="searchModal" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="searchTitle">
+      <button class="modal-close" data-close="searchModal">×</button>
+      <h3 id="searchTitle">搜索其他版本</h3>
+      <div class="search-row">
+        <input class="text-input" id="searchInput" placeholder="输入歌名 歌手，例如：你听得到 周杰伦" />
+        <button class="btn primary small" id="searchGoBtn">搜索</button>
+      </div>
+      <div id="searchResults" class="search-results"></div>
+    </div>
+  </div>
+
+  <!-- 手动粘贴歌单文字 -->
+  <div class="modal-backdrop" id="textModal" aria-hidden="true">
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="textTitle">
+      <button class="modal-close" data-close="textModal">×</button>
+      <h3 id="textTitle">手动粘贴歌单文字</h3>
+      <p class="tiny-note">每行一首，可带时间戳；例如：<code>0:00 歌名 - 歌手</code>。</p>
+      <textarea id="manualText" rows="7" spellcheck="false" placeholder="0:00 天真的橡皮 - 歌手&#10;4:22 星星和我们 - 歌手"></textarea>
+      <div class="modal-actions">
+        <button class="btn subtle" data-close="textModal">取消</button>
+        <button class="btn primary" id="parseTextBtn">解析并匹配</button>
+      </div>
+      <p class="modal-error" id="textError"></p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

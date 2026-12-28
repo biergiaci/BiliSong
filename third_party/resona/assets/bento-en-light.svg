@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Resona Features">
+  <!-- Card 1 (Top-Left Wide 690x258): Search Everywhere -->
+  <rect x="0.75" y="0.75" width="688.5" height="256.5" rx="24" fill="#f5f5f7" stroke="#e5e5ea" stroke-width="1.5"/>
+
+  <g>
+    <rect x="36" y="58" width="116" height="40" rx="20" fill="#e8f2ff" stroke="#b3d4fc" stroke-width="1.2"/>
+    <circle cx="57" cy="78" r="6.2" fill="none" stroke="#0071e3" stroke-opacity="0.25" stroke-width="2"/>
+    <path d="M57 71.8 A6.2 6.2 0 0 1 63.2 78" fill="none" stroke="#0071e3" stroke-width="2" stroke-linecap="round"/>
+    <text x="72" y="83" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.8" font-weight="550" fill="#1d1d1f">Shazam</text>
+
+    <rect x="164" y="58" width="114" height="40" rx="20" fill="#e8f2ff" stroke="#b3d4fc" stroke-width="1.2"/>
+    <circle cx="185" cy="78" r="6.2" fill="none" stroke="#0071e3" stroke-opacity="0.25" stroke-width="2"/>
+    <path d="M191.2 78 A6.2 6.2 0 0 1 185 84.2" fill="none" stroke="#0071e3" stroke-width="2" stroke-linecap="round"/>
+    <text x="200" y="83" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.8" font-weight="550" fill="#1d1d1f">NetEase</text>
+
+    <rect x="290" y="54" width="212" height="48" rx="24" fill="#e5f7ea" stroke="#24a846" stroke-width="1.8"/>
+    <circle cx="318" cy="78" r="5.5" fill="#24a846"/>
+    <text x="334" y="83" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" font-weight="650" fill="#24a846">Game OST · Found</text>
+
+    <rect x="514" y="58" width="140" height="40" rx="20" fill="#ffffff" stroke="#d8d8df" stroke-width="1.2" opacity="0.54"/>
+    <circle cx="536" cy="78" r="4.2" fill="none" stroke="#86868b" stroke-width="1.6" opacity="0.7"/>
+    <text x="550" y="83" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.2" font-weight="500" fill="#6e6e73" opacity="0.78">Comments</text>
+  </g>
+
+  <text x="36" y="150" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="650" letter-spacing="1.4" fill="#0071e3">SEARCH EVERYWHERE</text>
+  <text x="36" y="182" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="22.5" font-weight="650" letter-spacing="-0.3" fill="#1d1d1f">Every place a song could hide.</text>
+  <text x="36" y="211" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">Music catalogs, video comments, and your own folders search together.</text>
+  <text x="36" y="232" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">The moment the real song is found, it lights up green and plays.</text>
+
+  <!-- Card 2 (Top-Right Compact 490x258): Right Song, Exact Moment -->
+  <rect x="710.75" y="0.75" width="488.5" height="256.5" rx="24" fill="#f5f5f7" stroke="#e5e5ea" stroke-width="1.5"/>
+
+  <g>
+    <line x1="744" y1="84" x2="1164" y2="84" stroke="#dcdce2" stroke-width="1"/>
+    <rect x="872" y="42" width="135" height="84" rx="10" fill="#e5f7ea" stroke="#98dfb0" stroke-width="1"/>
+    <rect x="748" y="77.0" width="6" height="14" rx="3" fill="#79aef0" opacity="0.52"/><rect x="761" y="72.0" width="6" height="24" rx="3" fill="#79aef0" opacity="0.52"/><rect x="774" y="75.0" width="6" height="18" rx="3" fill="#79aef0" opacity="0.52"/><rect x="787" y="67.0" width="6" height="34" rx="3" fill="#79aef0" opacity="0.52"/><rect x="800" y="71.0" width="6" height="26" rx="3" fill="#79aef0" opacity="0.52"/><rect x="813" y="62.0" width="6" height="44" rx="3" fill="#79aef0" opacity="0.52"/><rect x="826" y="69.0" width="6" height="30" rx="3" fill="#79aef0" opacity="0.52"/><rect x="839" y="74.0" width="6" height="20" rx="3" fill="#79aef0" opacity="0.52"/><rect x="852" y="60.0" width="6" height="48" rx="3" fill="#79aef0" opacity="0.52"/><rect x="865" y="66.0" width="6" height="36" rx="3" fill="#79aef0" opacity="0.52"/><rect x="878" y="57.0" width="6" height="54" rx="3" fill="#28b84c" opacity="0.95"/><rect x="891" y="53.0" width="6" height="62" rx="3" fill="#28b84c" opacity="0.95"/><rect x="904" y="59.0" width="6" height="50" rx="3" fill="#28b84c" opacity="0.95"/><rect x="917" y="50.0" width="6" height="68" rx="3" fill="#28b84c" opacity="0.95"/><rect x="930" y="55.0" width="6" height="58" rx="3" fill="#28b84c" opacity="0.95"/><rect x="943" y="48.0" width="6" height="72" rx="3" fill="#28b84c" opacity="0.95"/><rect x="956" y="57.0" width="6" height="54" rx="3" fill="#28b84c" opacity="0.95"/><rect x="969" y="52.0" width="6" height="64" rx="3" fill="#28b84c" opacity="0.95"/><rect x="982" y="61.0" width="6" height="46" rx="3" fill="#28b84c" opacity="0.95"/><rect x="995" y="56.0" width="6" height="56" rx="3" fill="#28b84c" opacity="0.95"/><rect x="1008" y="63.0" width="6" height="42" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1021" y="69.0" width="6" height="30" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1034" y="66.0" width="6" height="36" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1047" y="71.0" width="6" height="26" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1060" y="64.0" width="6" height="40" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1073" y="69.0" width="6" height="30" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1086" y="73.0" width="6" height="22" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1099" y="71.0" width="6" height="26" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1112" y="75.0" width="6" height="18" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1125" y="73.0" width="6" height="22" rx="3" fill="#79aef0" opacity="0.52"/><rect x="1138" y="77.0" width="6" height="14" rx="3" fill="#79aef0" opacity="0.52"/>
+    <rect x="1024" y="18" width="140" height="23" rx="11.5" fill="#e5f7ea" stroke="#98dfb0" stroke-width="1"/>
+    <text x="1094" y="33.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="600" fill="#24a846">00:11 – 00:19</text>
+  </g>
+
+  <text x="746" y="150" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="650" letter-spacing="1.4" fill="#24a846">NO MORE WRONG GUESSES</text>
+  <text x="746" y="182" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="22.5" font-weight="650" letter-spacing="-0.3" fill="#1d1d1f">Right song. Exact moment.</text>
+  <text x="746" y="211" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">Double-checked against the real track before</text>
+  <text x="746" y="232" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">appearing — then cues straight to that melody.</text>
+
+  <!-- Card 3 (Bottom-Left Compact 490x258): Your Own Music Folders -->
+  <rect x="0.75" y="280.75" width="488.5" height="258.5" rx="24" fill="#f5f5f7" stroke="#e5e5ea" stroke-width="1.5"/>
+
+  <g>
+    <rect x="36" y="335" width="176" height="44" rx="22" fill="#ffffff" stroke="#d8d8df" stroke-width="1.2"/>
+    <circle cx="56" cy="357" r="4.5" fill="#24a846"/>
+    <path d="M70 350 h7 l2.5 2.5 h8.5 v11.5 h-18 z" fill="none" stroke="#1d1d1f" stroke-width="1.5" stroke-linejoin="round" opacity="0.82"/>
+    <text x="95" y="362" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.8" font-weight="560" fill="#1d1d1f">Game OST</text>
+    <text x="176" y="362" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.8" fill="#86868b">128</text>
+
+    <rect x="223" y="335" width="138" height="44" rx="22" fill="none" stroke="#0071e3" stroke-width="1.3" stroke-dasharray="5 4"/>
+    <text x="292" y="362" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.2" font-weight="550" fill="#0071e3">+ Add Library</text>
+
+    <rect x="372" y="343" width="84" height="28" rx="14" fill="#e5f7ea" stroke="#98dfb0" stroke-width="1"/>
+    <text x="414" y="361" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#24a846">Offline</text>
+  </g>
+
+  <text x="36" y="426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="650" letter-spacing="1.4" fill="#24a846">YOUR OWN MUSIC</text>
+  <text x="36" y="458" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="22.5" font-weight="650" letter-spacing="-0.3" fill="#1d1d1f">Search your folders, offline.</text>
+  <text x="36" y="487" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">Add any game soundtrack or personal music</text>
+  <text x="36" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">folder in one click — even with no internet.</text>
+
+  <!-- Card 4 (Bottom-Right Wide 690x258): Real Videos -->
+  <rect x="510.75" y="280.75" width="688.5" height="258.5" rx="24" fill="#f5f5f7" stroke="#e5e5ea" stroke-width="1.5"/>
+
+  <line x1="546" y1="357" x2="1164" y2="357" stroke="#dcdce2" stroke-width="1"/>
+  <g><rect x="546.0" y="338" width="132" height="38" rx="19" fill="#e8f2ff" stroke="#b3d4fc" stroke-width="1.2"/><text x="612.0" y="362" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.2" font-weight="550" fill="#0071e3">Voiceovers</text></g><g><rect x="690.0" y="338" width="148" height="38" rx="19" fill="#e5f7ea" stroke="#98dfb0" stroke-width="1.2"/><text x="764.0" y="362" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.2" font-weight="550" fill="#24a846">Sped-Up Edits</text></g><g><rect x="850.0" y="338" width="144" height="38" rx="19" fill="#ffffff" stroke="#d8d8df" stroke-width="1.2"/><text x="922.0" y="362" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.2" font-weight="550" fill="#1d1d1f">Covers &amp; Live</text></g><g><rect x="1006.0" y="338" width="158" height="38" rx="19" fill="#ffffff" stroke="#d8d8df" stroke-width="1.2"/><text x="1085.0" y="362" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="13.2" font-weight="550" fill="#1d1d1f">Video Comments</text></g>
+
+  <text x="546" y="426" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="650" letter-spacing="1.4" fill="#0071e3">REAL VIDEOS</text>
+  <text x="546" y="458" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="22.5" font-weight="650" letter-spacing="-0.3" fill="#1d1d1f">Even when someone talks over it.</text>
+  <text x="546" y="487" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">Commentary, slightly sped-up clips, live covers, or obscure game scores —</text>
+  <text x="546" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="14.2" fill="#6e6e73">Resona listens right past the chatter to catch the tune underneath.</text>
+</svg>

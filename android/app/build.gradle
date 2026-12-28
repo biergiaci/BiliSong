@@ -1,0 +1,83 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+
+def localProperties = new Properties()
+def localPropertiesFile = project.file('../local.properties')
+if (localPropertiesFile.exists()) {
+    localPropertiesFile.withInputStream { localProperties.load(it) }
+}
+
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = project.file('../keystore.properties')
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
+def buildPythonPath = localProperties.getProperty('buildPython') ?: System.getenv('CHAQUOPY_BUILD_PYTHON')
+
+android {
+    namespace 'com.bilisong.mobile'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.bilisong.mobile'
+        minSdk 24
+        targetSdk 34
+        versionCode 11
+        versionName '2.5.4'
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            if (keystorePropertiesFile.exists()) {
+                storeFile file(keystoreProperties.getProperty('storeFile'))
+                storePassword keystoreProperties.getProperty('storePassword')
+                keyAlias keystoreProperties.getProperty('keyAlias')
+                keyPassword keystoreProperties.getProperty('keyPassword')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (keystorePropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            if (keystorePropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.12'
+        if (buildPythonPath) {
+            buildPython(buildPythonPath)
+        }
+        pip {
+            options '--no-cache-dir', '--disable-pip-version-check'
+            install 'fastapi==0.95.2'
+            install 'uvicorn==0.23.2'
+            install 'httpx==0.29.0'
+            install 'qrcode==8.3.1'
+            install 'cryptography==42.0.8'
+            install 'numpy==1.26.2'
+        }
+    }
+}

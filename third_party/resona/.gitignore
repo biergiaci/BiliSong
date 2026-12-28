@@ -1,0 +1,24 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.resona_cache/
+.resona_work/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.webm
+*.pcm
+.DS_Store
+
+# Local internal workflow docs (keep public repo root focused on READMEs & open-source standards)
+全局项目开发规划.md
+最终项目目标.md
+当前项目状态.md
+下一轮更新计划.md
+历史更新记录.md

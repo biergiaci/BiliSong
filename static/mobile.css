@@ -1,0 +1,1054 @@
+/* BiliSong · 手机版布局（复用 style.css 的组件皮肤） */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body.mobile-app {
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mobile-app .bg-glow {
+  opacity: .55;
+  filter: blur(80px);
+}
+
+.mobile-app .bg-glow-a {
+  width: 320px;
+  height: 320px;
+  top: -140px;
+  left: -120px;
+}
+
+.mobile-app .bg-glow-b {
+  width: 300px;
+  height: 300px;
+  bottom: -160px;
+  right: -130px;
+}
+
+/* ---------- 顶栏 ---------- */
+.m-header {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+  background: rgba(11, 13, 23, .86);
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+
+.m-header .brand {
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 10px;
+}
+
+.m-header .logo {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  border-radius: 12px;
+  font-size: 19px;
+  box-shadow: 0 8px 22px rgba(255, 95, 126, .28);
+}
+
+.m-header .brand-text {
+  min-width: 0;
+}
+
+.m-header .brand-text b {
+  display: block;
+  font-size: 15px;
+  line-height: 1.25;
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+
+.m-header .brand-text span {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  letter-spacing: .18em;
+  color: var(--muted);
+}
+
+.m-header .account-btn {
+  flex: 0 1 auto;
+  max-width: 172px;
+  min-height: 36px;
+  padding: 7px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.m-header .account-btn span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 主内容 ---------- */
+.mobile-app main {
+  position: relative;
+  z-index: 1;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 0 14px calc(104px + env(safe-area-inset-bottom));
+}
+
+.m-install-note {
+  margin: 18px 0 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.m-install-note a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.mobile-app .tab-panel {
+  padding-top: 16px;
+}
+
+/* ---------- 顶部介绍 ---------- */
+.m-hero {
+  padding: 10px 4px 20px;
+}
+
+.m-hero .eyebrow {
+  font-size: 10.5px;
+  letter-spacing: .14em;
+}
+
+.m-hero h1 {
+  margin: 10px 0 10px;
+  font-size: clamp(28px, 8.4vw, 38px);
+  line-height: 1.22;
+  letter-spacing: -.02em;
+  font-weight: 820;
+}
+
+.m-hero h1 em {
+  font-style: normal;
+  background: linear-gradient(95deg, #ffd089 0%, #ff7f7b 52%, #ff5f7e 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.m-hero p {
+  margin: 0;
+  max-width: 34em;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--muted);
+}
+
+/* ---------- 识歌卡 ---------- */
+.mobile-app .m-search-card {
+  padding: 16px 14px 14px;
+  border-radius: 22px;
+  margin-bottom: 18px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .32);
+}
+
+.mobile-app .search-card-head {
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.mobile-app .search-card textarea {
+  min-height: 92px;
+  padding: 13px 14px;
+  border-radius: 15px;
+  font-size: 16px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.mobile-app .m-seg-row {
+  margin-top: 12px;
+}
+
+.mobile-app .m-seg-row .seg {
+  display: flex;
+  width: 100%;
+  padding: 4px;
+  border-radius: 14px;
+}
+
+.mobile-app .m-seg-row .seg button {
+  flex: 1 1 0;
+  padding: 10px 4px;
+  border-radius: 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.mobile-app .m-actions {
+  display: flex;
+  gap: 9px;
+  margin-top: 12px;
+}
+
+.mobile-app .m-actions .btn {
+  min-height: 46px;
+  border-radius: 14px;
+  font-size: 14px;
+  justify-content: center;
+}
+
+.mobile-app .m-actions #pasteBtn {
+  flex: 0 0 76px;
+  padding: 0 12px;
+}
+
+.mobile-app .m-actions #startBtn {
+  flex: 1 1 auto;
+  padding: 0 16px;
+  box-shadow: 0 10px 26px rgba(255, 95, 126, .3);
+}
+
+.mobile-app .m-search-card .hint {
+  margin: 10px 2px 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.mobile-app .match-platforms {
+  gap: 7px 12px;
+  margin-top: 10px;
+  padding: 9px 10px;
+  font-size: 12px;
+}
+
+.mobile-app .match-platforms label {
+  min-height: 28px;
+}
+
+.mobile-app .filter-tabs {
+  gap: 6px;
+  margin: 0 0 12px;
+}
+
+.mobile-app .filter-tabs button {
+  min-height: 34px;
+  padding: 6px 11px;
+  font-size: 12px;
+}
+
+.mobile-app .m-search-card .advanced {
+  margin-top: 12px;
+}
+
+.mobile-app .m-search-card .advanced summary {
+  font-size: 12px;
+  padding: 8px 0;
+}
+
+.mobile-app .m-search-card .adv-note {
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.mobile-app .m-search-card .search-card-foot {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.mobile-app .m-search-card .link-btn {
+  font-size: 12.5px;
+  padding: 4px 0;
+}
+
+/* 手机端输入控件统一 16px，避免 iOS 聚焦时放大页面 */
+.mobile-app input[type="text"],
+.mobile-app input[type="search"],
+.mobile-app input:not([type]),
+.mobile-app textarea,
+.mobile-app select {
+  font-size: 16px !important;
+  line-height: 1.5;
+}
+
+.mobile-app .text-input,
+.mobile-app select.text-input {
+  min-height: 46px;
+  border-radius: 13px;
+  padding: 10px 12px;
+}
+
+/* ---------- 动态内容：任务、视频、歌曲、收藏、记录 ---------- */
+.mobile-app #jobArea {
+  margin-bottom: 14px;
+}
+
+.mobile-app .job-card {
+  padding: 14px;
+  border-radius: 18px;
+}
+
+.mobile-app .job-note {
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.mobile-app .video-card {
+  gap: 12px;
+  padding: 12px;
+  border-radius: 18px;
+  grid-template-columns: 1fr;
+}
+
+.mobile-app .video-cover {
+  width: 100%;
+  max-width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 14px;
+}
+
+.mobile-app .video-info h3 {
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.mobile-app .video-meta {
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.mobile-app .video-desc {
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.mobile-app .source-pills {
+  gap: 6px;
+}
+
+.mobile-app .source-pill {
+  font-size: 10.5px;
+  padding: 4px 8px;
+}
+
+.mobile-app .result-toolbar {
+  position: static;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 18px;
+  margin: 14px 0 10px;
+}
+
+.mobile-app .result-toolbar strong {
+  font-size: 13px;
+}
+
+.mobile-app .result-toolbar .result-meta {
+  font-size: 11.5px;
+  flex: 1 1 100%;
+}
+
+.mobile-app .toolbar-actions {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+}
+
+.mobile-app .toolbar-actions .btn {
+  flex: 1 1 0;
+  min-height: 42px;
+  padding: 0 10px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  justify-content: center;
+}
+
+.mobile-app .warnings {
+  padding: 10px 12px;
+  border-radius: 14px;
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.mobile-app .rematch-prompt {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 12px;
+}
+
+.mobile-app .rematch-prompt .btn {
+  width: 100%;
+  min-height: 42px;
+}
+
+.mobile-app .song-card {
+  padding: 13px 12px;
+  border-radius: 17px;
+  margin-bottom: 10px;
+}
+
+.mobile-app .song-title-row {
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.mobile-app .song-title-row > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.mobile-app .song-query {
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.mobile-app .song-query span {
+  font-size: 10.5px;
+  padding: 3px 7px;
+}
+
+.mobile-app .song-query b {
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.mobile-app .song-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.mobile-app .cand-select {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  font-size: 14px;
+}
+
+.mobile-app .song-controls .icon-btn {
+  min-height: 38px;
+  padding: 7px 11px;
+  border-radius: 11px;
+  font-size: 12px;
+}
+
+.mobile-app .song-controls .btn-fav {
+  flex: 0 0 42px;
+  width: 42px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.mobile-app .song-controls .btn-fav.active {
+  background: rgba(255, 180, 84, .1);
+  border-color: rgba(255, 180, 84, .34);
+  color: var(--accent-2);
+}
+
+.mobile-app .match-badge {
+  font-size: 10px;
+  padding: 3px 7px;
+}
+
+.mobile-app .song-sub {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #ffd0c4;
+}
+
+.mobile-app .song-candidates {
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.mobile-app .song-reason {
+  font-size: 11px;
+  line-height: 1.65;
+  margin-top: 6px;
+}
+
+.mobile-app .empty-state {
+  padding: 26px 16px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  border-radius: 18px;
+}
+
+/* ---------- 页头（收藏 / 记录） ---------- */
+.mobile-app .page-head {
+  padding: 6px 2px 16px;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.mobile-app .page-head h2 {
+  font-size: 23px;
+  margin: 4px 0 6px;
+}
+
+.mobile-app .page-head p {
+  max-width: 36em;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.mobile-app .page-head .page-actions {
+  flex: 0 0 auto;
+  padding-top: 18px;
+}
+
+.mobile-app .page-head .page-actions .btn {
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mobile-app .fav-card {
+  padding: 12px;
+  border-radius: 17px;
+  gap: 10px;
+  margin-bottom: 10px;
+  align-items: flex-start;
+}
+
+.mobile-app .fav-cover {
+  width: 56px;
+  height: 56px;
+  border-radius: 11px;
+}
+
+.mobile-app .fav-main {
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.mobile-app .fav-main b {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.mobile-app .fav-main span {
+  font-size: 11.5px;
+  line-height: 1.55;
+  margin-top: 3px;
+}
+
+.mobile-app .fav-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 9px;
+}
+
+.mobile-app .fav-actions .icon-btn {
+  flex: 1 1 auto;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mobile-app .history-item {
+  width: 100%;
+  padding: 12px;
+  gap: 10px;
+  border-radius: 17px;
+  margin-bottom: 10px;
+  align-items: flex-start;
+}
+
+.mobile-app .history-cover {
+  width: 70px;
+  flex: 0 0 70px;
+  border-radius: 11px;
+}
+
+.mobile-app .history-main {
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.mobile-app .history-main b {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.mobile-app .history-main .history-meta {
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.mobile-app .history-prev {
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.mobile-app .history-prev span {
+  font-size: 10.5px;
+  padding: 3px 7px;
+  max-width: 100%;
+}
+
+.mobile-app .history-side {
+  display: none;
+}
+
+/* ---------- 玩法步骤 / 页脚 ---------- */
+.m-steps {
+  margin: 22px 2px 0;
+  display: grid;
+  gap: 8px;
+}
+
+.m-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, .06);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, .025);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.m-step b {
+  flex: 0 0 auto;
+  font-size: 11px;
+  letter-spacing: .06em;
+  color: var(--accent-2);
+}
+
+.m-step span {
+  min-width: 0;
+  color: var(--muted);
+}
+
+.m-footer {
+  display: grid;
+  gap: 6px;
+  margin: 24px 2px 0;
+  padding: 0;
+  font-size: 10.5px;
+  line-height: 1.65;
+  color: var(--muted);
+  text-align: left;
+}
+
+.m-footer span:first-child {
+  color: var(--text);
+  font-size: 11px;
+  letter-spacing: .08em;
+}
+
+/* ---------- 底部导航 ---------- */
+.m-bottom-nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 70;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+  background: rgba(11, 13, 23, .92);
+  border-top: 1px solid rgba(255, 255, 255, .07);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+}
+
+.m-bottom-nav .tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 52px;
+  padding: 6px 4px;
+  border-radius: 14px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.2;
+  letter-spacing: .04em;
+}
+
+.m-bottom-nav .tab.active {
+  background: rgba(255, 95, 126, .10);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.m-bottom-nav .tab:active {
+  background: rgba(255, 255, 255, .06);
+}
+
+.m-bottom-nav .m-nav-ico {
+  font-size: 18px;
+  line-height: 1;
+  color: inherit;
+}
+
+.m-bottom-nav .tab.active .m-nav-ico {
+  color: var(--accent);
+}
+
+.m-bottom-nav .pill {
+  position: absolute;
+  top: 4px;
+  left: calc(50% + 5px);
+  margin: 0;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  line-height: 17px;
+  text-align: center;
+  background: var(--accent);
+  color: #1b0b10;
+}
+
+/* ---------- 底部弹层 ---------- */
+.mobile-app .modal-backdrop {
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0;
+  z-index: 120;
+}
+
+.mobile-app .modal {
+  width: 100%;
+  max-width: 640px;
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  margin: 0 auto;
+  padding: 20px 18px calc(20px + env(safe-area-inset-bottom));
+  border-radius: 24px 24px 0 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  animation: m-sheet-in .26s cubic-bezier(.22, .8, .3, 1);
+}
+
+.mobile-app .modal-wide {
+  width: 100%;
+  max-width: 640px;
+}
+
+@keyframes m-sheet-in {
+  from { transform: translateY(40px); opacity: .4; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+.mobile-app .modal::before {
+  content: "";
+  display: block;
+  width: 40px;
+  height: 4px;
+  margin: -8px auto 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .16);
+}
+
+.mobile-app .modal h3 {
+  font-size: 18px;
+  padding-right: 42px;
+}
+
+.mobile-app .modal-close {
+  top: 14px;
+  right: 12px;
+  width: 36px;
+  height: 36px;
+  font-size: 21px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mobile-app .modal p,
+.mobile-app .modal .tiny-note,
+.mobile-app .modal .save-count,
+.mobile-app .modal .qr-status {
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.mobile-app .modal-tabs {
+  gap: 4px;
+  margin: 12px 0;
+}
+
+.mobile-app .modal-tabs button {
+  padding: 10px 4px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.mobile-app #loginPlatformTabs button {
+  padding: 8px 4px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: normal;
+  text-overflow: clip;
+}
+
+.mobile-app .qr-box {
+  width: min(210px, 62vw);
+  height: min(210px, 62vw);
+  margin: 14px auto 8px;
+  border-radius: 18px;
+}
+
+.mobile-app .modal .btn {
+  min-height: 44px;
+  border-radius: 13px;
+  font-size: 13px;
+}
+
+.mobile-app .modal-actions {
+  display: flex;
+  gap: 9px;
+  margin-top: 16px;
+}
+
+.mobile-app .modal-actions .btn {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.mobile-app .modal .text-input,
+.mobile-app .modal textarea,
+.mobile-app .modal select {
+  width: 100%;
+  font-size: 16px;
+}
+
+.mobile-app .modal textarea {
+  min-height: 104px;
+  border-radius: 14px;
+  padding: 11px 12px;
+  resize: vertical;
+}
+
+.mobile-app .modal .search-row {
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.mobile-app .modal .search-row .btn {
+  flex: 0 0 auto;
+  min-width: 64px;
+}
+
+.mobile-app .search-results {
+  max-height: 46vh;
+  max-height: 46dvh;
+  gap: 8px;
+}
+
+.mobile-app .search-item {
+  padding: 11px 12px;
+  border-radius: 14px;
+}
+
+.mobile-app .login-logged {
+  gap: 10px;
+  padding: 12px;
+}
+
+.mobile-app .login-logged .btn {
+  min-height: 36px;
+  padding: 0 10px;
+}
+
+.mobile-app .notice {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  font-size: 12px;
+}
+
+.mobile-app .save-success {
+  padding: 18px 8px 8px;
+}
+
+.mobile-app .save-success a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 42px;
+  font-size: 13px;
+}
+
+/* ---------- 全屏授权墙 ---------- */
+.auth-wall {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(11, 13, 23, .94);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+
+.auth-wall .auth-card {
+  width: 100%;
+  max-width: 340px;
+  padding: 26px 22px;
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, .08);
+  background: var(--panel);
+  text-align: center;
+}
+
+.auth-wall .auth-card .logo {
+  display: inline-flex;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 14px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 18px;
+  background: linear-gradient(135deg, #ffb454, #ff5f7e);
+  color: #1a0b10;
+  font-size: 27px;
+  font-weight: 800;
+}
+
+.auth-wall .auth-card h2 {
+  font-size: 19px;
+  margin-bottom: 8px;
+}
+
+.auth-wall .auth-card p {
+  margin: 0 0 6px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.auth-wall .auth-card .auth-note {
+  margin-top: 10px;
+  font-size: 11px;
+}
+
+/* ---------- 提示条 ---------- */
+.mobile-app .toast {
+  bottom: calc(84px + env(safe-area-inset-bottom));
+  max-width: calc(100vw - 32px);
+  z-index: 600;
+  font-size: 12px;
+}
+
+.mobile-app .toast.show {
+  transform: translate(-50%, 0);
+}
+
+@media (min-width: 560px) {
+  .mobile-app main {
+    padding-left: 22px;
+    padding-right: 22px;
+  }
+
+  .mobile-app .m-hero {
+    padding-top: 18px;
+  }
+
+  .mobile-app .song-controls {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .mobile-app .cand-select {
+    flex: 1 1 100%;
+  }
+
+  .mobile-app .song-controls .btn-fav {
+    flex: 0 0 42px;
+  }
+}
+
+@media (max-width: 360px) {
+  .m-header .brand-text b {
+    font-size: 14px;
+  }
+
+  .m-header .account-btn {
+    max-width: 146px;
+    font-size: 11px;
+    padding: 6px 8px;
+  }
+
+  .mobile-app .page-head {
+    flex-wrap: wrap;
+  }
+
+  .mobile-app .page-head .page-actions {
+    padding-top: 0;
+  }
+
+  .mobile-app .modal-tabs button {
+    font-size: 11.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-app .modal {
+    animation: none;
+  }
+}

@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "resona"
+version = "0.3.0"
+description = "知音 (Resona) — Waveform-verified audio & video music identifier with live multi-source racing."
+readme = "README.md"
+authors = [{ name = "FloatingFaust" }]
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
+requires-python = ">=3.10"
+keywords = ["bgm", "music-recognition", "shazam", "bilibili", "audio-fingerprint", "ncc", "video", "mcp"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+]
+
+dependencies = [
+    "yt-dlp>=2025.1.1",
+    "imageio-ffmpeg>=0.5.1",
+    "shazamio>=0.8.0,<1",
+    "numpy>=1.24,<3",
+    "scipy>=1.10,<2",
+    "librosa>=0.10,<1",
+    "soundfile>=0.12,<1",
+    "cryptography>=42.0",
+    "httpx>=0.27",
+    "rich>=13.7",
+]
+
+[project.urls]
+Homepage = "https://github.com/HerrFaustus/resona"
+Repository = "https://github.com/HerrFaustus/resona"
+Issues = "https://github.com/HerrFaustus/resona/issues"
+
+[project.optional-dependencies]
+web = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "python-multipart>=0.0.12",
+]
+mcp = [
+    "mcp>=1.2",
+]
+speech = [
+    "demucs>=4,<5",
+]
+all = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "python-multipart>=0.0.12",
+    "mcp>=1.2",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+resona = "resona.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+resona = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

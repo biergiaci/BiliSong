@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 应用通过 127.0.0.1 连接随应用启动的本地服务，需要允许回环明文流量。 -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
