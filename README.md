@@ -1,4 +1,4 @@
-# BiliSong — B站听歌收藏助手
+# BiliSong — B站识别歌曲收藏助手
 
 <img src="static/icon-512.png" width="120" alt="BiliSong 图标">
 
