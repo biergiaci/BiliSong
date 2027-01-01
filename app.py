@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hmac
 import io
 import json
@@ -58,7 +59,7 @@ from backend.recognizer import (
 )
 
 APP_NAME = "B站听歌收藏助手"
-APP_VERSION = "2.5.7"
+APP_VERSION = "2.6.1"
 MOBILE_KEY_FILE = DATA_DIR / "mobile_access.txt"
 MOBILE_COOKIE_NAME = "bilisong_key"
 MOBILE_HEADER_NAME = "X-BiliSong-Key"
@@ -335,6 +336,41 @@ async def search_netease(
         return []
 
 
+def _safe_int(value: Any) -> int:
+    """把接口里的数值/数字字符串安全转成 int，脏数据降级为 0。"""
+    try:
+        if isinstance(value, bool) or value in (None, ""):
+            return 0
+        return max(0, int(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _parse_duration_ms(value: Any, *, seconds: bool) -> int:
+    """解析时长：支持毫秒/秒数字、数字字符串和 mm:ss、hh:mm:ss，非法值返回 0。"""
+    try:
+        if isinstance(value, bool) or value in (None, ""):
+            return 0
+        if isinstance(value, (int, float)):
+            number = float(value)
+            return max(0, int(round(number * (1000 if seconds else 1))))
+        text = str(value).strip()
+        if not text:
+            return 0
+        if ":" in text:
+            parts = text.split(":")
+            if len(parts) not in (2, 3):
+                return 0
+            total = 0.0
+            for part in parts:
+                total = total * 60 + float(part)
+            return max(0, int(round(total * 1000)))
+        number = float(text)
+        return max(0, int(round(number * (1000 if seconds else 1))))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def clean_candidate(c: dict[str, Any], platform: str = "netease") -> dict[str, Any]:
     """把三平台搜索结果整理成前端统一的曲目结构。"""
     if platform not in PLATFORMS:
@@ -343,9 +379,16 @@ def clean_candidate(c: dict[str, Any], platform: str = "netease") -> dict[str, A
     if raw_id in (None, ""):
         raw_id = c.get("hash") if platform == "kugou" else c.get("track_id")
     track_id = str(raw_id) if raw_id not in (None, "") else ""
-    duration = c.get("duration_ms") or 0
+    duration = _safe_int(c.get("duration_ms"))
     if not duration and platform == "kugou":
-        duration = int(float(c.get("duration") or 0) * 1000)
+        # 酷狗新版搜索已直接给出毫秒级 timelen；旧字段 duration 是秒数（也可能是 mm:ss）。
+        duration = _safe_int(c.get("timelen")) or _parse_duration_ms(c.get("duration"), seconds=True)
+    elif not duration:
+        raw_duration = c.get("duration")
+        if isinstance(raw_duration, str) and ":" in raw_duration:
+            duration = _parse_duration_ms(raw_duration, seconds=True)
+        else:
+            duration = _safe_int(raw_duration)
     item: dict[str, Any] = {
         "key": f"{platform}:{track_id}",
         "platform": platform,
@@ -411,7 +454,12 @@ async def search_platform(
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
     for candidate in raw or []:
-        cleaned = clean_candidate(candidate, platform)
+        try:
+            cleaned = clean_candidate(candidate, platform)
+        except Exception as exc:
+            # 单条脏数据只跳过该候选，不能击穿整个多平台 gather。
+            print(f"[match] {platform} 候选清洗失败 {query!r}: {exc}")
+            continue
         if not cleaned["track_id"] or cleaned["key"] in seen:
             continue
         seen.add(cleaned["key"])
@@ -419,6 +467,22 @@ async def search_platform(
     if stats is not None:
         stats["raw_count"] += len(results)
     return results
+
+
+def _merge_platform_stats(
+    previous: dict[str, Any] | None,
+    current: dict[str, Any],
+) -> dict[str, Any]:
+    """合并同一平台多轮搜索统计：累计原始条数、保留首次真实错误。"""
+    previous = previous if isinstance(previous, dict) else {}
+    merged: dict[str, Any] = {
+        "attempted": bool(previous.get("attempted")) or bool(current.get("attempted")),
+        "raw_count": _safe_int(previous.get("raw_count")) + _safe_int(current.get("raw_count")),
+    }
+    error = current.get("error") or previous.get("error")
+    if error:
+        merged["error"] = error
+    return merged
 
 
 async def search_all_platforms(
@@ -430,6 +494,7 @@ async def search_all_platforms(
     title: str = "",
     artist: str = "",
     platform_details: dict[str, dict[str, Any]] | None = None,
+    expand_queries: bool = False,
 ) -> list[dict[str, Any]]:
     """并行搜索所选平台；清洗备选词逐轮重试、过滤跑偏候选，失败时由其他平台兜底。"""
     strict = bool(title or artist)
@@ -440,27 +505,38 @@ async def search_all_platforms(
     async def search_one(platform: str) -> list[dict[str, Any]]:
         stats: dict[str, Any] = {"attempted": False, "raw_count": 0}
         try:
-            result = await _search_one_platform(platform, stats)
+            try:
+                result = await _search_one_platform(platform, stats)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # 防御清洗/排序等非网络阶段的意外异常：只记在该平台，其他平台继续返回。
+                name = PLATFORM_NAMES.get(platform, platform)
+                song_errors.setdefault(platform, f"{name}：{_short_error(exc)}")
+                result = []
         finally:
             platform_error = song_errors.get(platform)
             if platform_error:
                 stats["error"] = platform_error
             if platform_details is not None:
-                platform_details[platform] = stats
+                platform_details[platform] = _merge_platform_stats(platform_details.get(platform), stats)
         return result
 
     async def _search_one_platform(platform: str, stats: dict[str, Any]) -> list[dict[str, Any]]:
-        pool_limit = max(int(limit), SEARCH_POOL_LIMIT)
+        # QQ 完整曲库接口支持 50 条/页，足够在严格匹配前保留足够的同名/多歌手版本；
+        # 网易云/酷狗仍用 20 条池，避免无谓放大请求和节流压力。
+        pool_limit = max(int(limit), 50 if platform == "qq" else SEARCH_POOL_LIMIT)
         relaxed_pool: list[dict[str, Any]] = []
         queries = build_search_queries(title, artist, query)
         if strict:
             # 换了歌名/歌手匹配后，第一轮候选池（20 条）基本够用；最多再试一个词就回退放宽，
             # 避免多个搜索词串联耗尽平台搜索超时预算（网易云相邻请求还要节流）。
             queries = queries[:2]
-        else:
+        elif not expand_queries:
             # 非严格模式（音频结果多轮 query 兜底）：调用方已经在外面逐个 query 重试，
             # 这里只搜传进来的这一个词，避免内外两层循环叠加出大量重复请求。
             queries = queries[:1]
+        # expand_queries=True 时保留所有清洗备选词（用于手动搜索：先搜原词，没结果再试去括号等）。
         for attempted_query in queries:
             if platform in song_errors:
                 break
@@ -510,7 +586,8 @@ async def search_all_platforms(
         *(search_one(p) for p in platforms)
     )
     if platform_errors is not None:
-        platform_errors.update(song_errors)
+        for p, error in song_errors.items():
+            platform_errors.setdefault(p, error)
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
     for group in groups:
@@ -519,6 +596,16 @@ async def search_all_platforms(
                 continue
             seen.add(candidate["key"])
             merged.append(candidate)
+    if strict and title:
+        # 跨平台合并时，某平台没有严格命中会回退到同名/近似歌手的放宽候选。
+        # 不能因为平台先后顺序让放宽候选（甚至错歌手翻唱）排在另一平台的严格命中之前，
+        # 否则 default_key 会默认选中错歌；同分时稳定排序保持原平台顺序。
+        merged.sort(
+            key=lambda c: (
+                bool(c.get("relaxed_match")),
+                -(candidate_relevance(c, title, artist) or 0.0),
+            )
+        )
     return merged
 
 
@@ -538,7 +625,9 @@ def platform_info_for(
     def _error(p: str) -> str | None:
         info = details.get(p)
         if isinstance(info, dict):
-            return info.get("error") or None
+            # details 记录了本次请求的真实诊断，不能回退到可能来自其他歌曲/旧任务的错误。
+            return (info.get("error") or None) if counts[p] == 0 else None
+        # 只有调用方根本没传该平台的 details 时，才回退到任务级平台错误。
         return (platform_errors or {}).get(p) if counts[p] == 0 else None
 
     return {
@@ -599,12 +688,20 @@ def platform_warning(
     return [f"部分平台搜索受限（{detail}），已自动采用其他平台结果；稍后可点「搜其他版本」重试。"]
 
 
+_TEXT_PHASE_BUDGET: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "bilisong_text_phase_budget", default=None
+)
+
+
 async def build_text_results(
     job_id: str,
     parsed: dict[str, Any],
     video: dict[str, Any],
     platforms: list[str] | None = None,
+    time_budget_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
+    if time_budget_seconds is None:
+        time_budget_seconds = _TEXT_PHASE_BUDGET.get()
     platforms = normalize_platforms(platforms)
     platform_names = " / ".join(PLATFORM_SHORT_NAMES[p] for p in platforms)
     songs = parsed["songs"]
@@ -658,6 +755,8 @@ async def build_text_results(
                 return (max(scores) if scores else -1.0, len(found))
 
             cleaned, details, errors = await search_orientation(title, artist)
+            default_details, default_errors = details, errors
+            searched_cleaned = list(cleaned)
             query_title, query_artist = title, artist
             # “歌手-歌名”与“歌名-歌手”字面无法可靠区分：先用默认顺序检索；
             # 若没有精确命中（双平台/官方曲目缺失或候选跑偏），再交换顺序重试，
@@ -674,9 +773,22 @@ async def build_text_results(
                     swapped_cleaned, swapped_details, swapped_errors = await search_orientation(
                         swapped_title, swapped_artist
                     )
+                    searched_cleaned.extend(swapped_cleaned)
                     swapped_score, swapped_count = orientation_score(
                         swapped_cleaned, swapped_title, swapped_artist
                     )
+                    # 两个检索方向都真实请求过：无论最终是否采纳交换方向，平台统计都要
+                    # 累加、任一轮遇到的限流/超时错误都要保留（最终无候选时才会暴露）。
+                    merged_details: dict[str, dict[str, Any]] = {}
+                    for p in platforms:
+                        first_info = default_details.get(p)
+                        second_info = swapped_details.get(p)
+                        if isinstance(first_info, dict) or isinstance(second_info, dict):
+                            merged_details[p] = _merge_platform_stats(first_info, second_info or {})
+                    merged_errors = dict(default_errors)
+                    for p, error in swapped_errors.items():
+                        merged_errors.setdefault(p, error)
+                    details, errors = merged_details, merged_errors
                     if (
                         swapped_score > best_score + 0.05
                         or (
@@ -685,8 +797,16 @@ async def build_text_results(
                             and swapped_count > best_count
                         )
                     ):
-                        cleaned, details, errors = swapped_cleaned, swapped_details, swapped_errors
+                        cleaned = swapped_cleaned
                         query_title, query_artist = swapped_title, swapped_artist
+            # 平台本轮已经给出候选时，不再把同一平台早先的报错当成任务级受限提示。
+            found_platforms = {c.get("platform") for c in searched_cleaned}
+            errors = {p: e for p, e in errors.items() if p not in found_platforms}
+            for p in found_platforms:
+                info = details.get(p)
+                if isinstance(info, dict) and info.get("error"):
+                    # 该平台在另一个检索方向已有候选：保留统计，但不能再标“受限/报错”。
+                    details[p] = {**info, "error": None}
             if errors:
                 platform_errors.update(errors)
             completed += 1
@@ -714,10 +834,78 @@ async def build_text_results(
             "occurrences": [song["time_seconds"]] if song.get("time_seconds") is not None else [],
         }
 
-    results = list(await asyncio.gather(*[match_one(i, s) for i, s in enumerate(songs)]))
-    warnings = platform_warning(platform_errors, platforms)
-    if warnings:
-        update_job(job_id, warnings=warnings)
+    def add_job_note(note: str) -> None:
+        if job_id not in JOBS or not note:
+            return
+        existing = list(JOBS[job_id].get("warnings") or [])
+        if note not in existing:
+            update_job(job_id, warnings=existing + [note])
+
+    def incomplete_item(i: int, song: dict[str, Any], note: str) -> dict[str, Any]:
+        """整批文字匹配超时/异常时，为未完成歌曲保留占位，避免丢掉已完成歌曲。"""
+        title = str(song.get("title") or song.get("query") or "")
+        raw_artist = str(song.get("artist") or "")
+        artist = "" if is_placeholder_artist(raw_artist) else raw_artist
+        return {
+            "index": i + 1,
+            "time": song.get("time"),
+            "start_seconds": song.get("time_seconds"),
+            "end_seconds": None,
+            "query_title": title,
+            "query_artist": artist,
+            "query": f"{title} {artist}".strip() or title,
+            "recognized_by": "text",
+            "confidence": "text_playlist",
+            "evidence": f"来自：{label}",
+            "candidates": [],
+            "default_track_id": None,
+            "default_key": None,
+            "platform_info": {
+                p: {
+                    "name": PLATFORM_NAMES[p],
+                    "count": 0,
+                    "raw_count": 0,
+                    "attempted": False,
+                    "error": note,
+                }
+                for p in platforms
+            },
+            "occurrences": [song["time_seconds"]] if song.get("time_seconds") is not None else [],
+        }
+
+    if time_budget_seconds is None or time_budget_seconds <= 0:
+        results = list(await asyncio.gather(*[match_one(i, s) for i, s in enumerate(songs)]))
+    else:
+        tasks = [asyncio.create_task(match_one(i, s)) for i, s in enumerate(songs)]
+        done, pending = await asyncio.wait(tasks, timeout=float(time_budget_seconds))
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        results = []
+        timed_out = 0
+        failed = 0
+        for i, (song, task) in enumerate(zip(songs, tasks)):
+            if task in done and not task.cancelled():
+                exc = task.exception()
+                if exc is None:
+                    results.append(task.result())
+                    continue
+                failed += 1
+                note = f"匹配失败：{_short_error(exc)}"
+            else:
+                timed_out += 1
+                note = f"文字歌单匹配超时（超过 {float(time_budget_seconds):.0f} 秒），未完成匹配"
+            results.append(incomplete_item(i, song, note))
+        if timed_out:
+            add_job_note(
+                f"文字歌单匹配达到 {float(time_budget_seconds):.0f} 秒时间上限，已完成 {total - timed_out - failed}/{total} 首，"
+                f"其余 {timed_out} 首未完成；可稍后重试、逐首点「搜其他版本」，或改用音频识别。"
+            )
+        if failed:
+            add_job_note(f"文字歌单有 {failed}/{total} 首在匹配阶段异常，已保留其余歌曲结果；可稍后重试这些歌曲。")
+    for warning in platform_warning(platform_errors, platforms):
+        add_job_note(warning)
     return results
 
 
@@ -730,6 +918,7 @@ async def build_audio_tracklist_results(
     plan: dict[str, Any] | None = None,
     time_budget_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
+    phase_started_at = time.monotonic()
     platforms = normalize_platforms(platforms)
     platform_names = " / ".join(PLATFORM_SHORT_NAMES[p] for p in platforms)
     duration = float(video.get("duration") or 0)
@@ -867,12 +1056,13 @@ async def build_audio_tracklist_results(
         nonlocal completed
         query = f"{item['title']} {item['artist']}".strip()
         details: dict[str, dict[str, Any]] = {}
+        local_errors: dict[str, str] = {}
         async with sem:
             searched = await search_all_platforms(
                 query,
                 platforms,
                 limit=4,
-                platform_errors=platform_errors,
+                platform_errors=local_errors,
                 title=item["title"],
                 artist=item["artist"],
                 platform_details=details,
@@ -895,6 +1085,10 @@ async def build_audio_tracklist_results(
         for cc in searched:
             if cc["track_id"] and all(x["key"] != cc["key"] for x in cands):
                 cands.append(cc)
+        found_platforms = {c.get("platform") for c in cands}
+        local_errors = {p: e for p, e in local_errors.items() if p not in found_platforms}
+        for p, error in local_errors.items():
+            platform_errors.setdefault(p, error)
         confidence = "multi_hit" if item["max_confidence"] else item["confidence"]
         return {
             "index": i + 1,
@@ -910,12 +1104,72 @@ async def build_audio_tracklist_results(
             "candidates": cands,
             "default_track_id": cands[0]["id"] if cands else None,
             "default_key": cands[0]["key"] if cands else None,
-            "platform_info": platform_info_for(cands, platforms, platform_errors, details),
+            "platform_info": platform_info_for(cands, platforms, local_errors, details),
             "occurrences": item["occurrences"],
             "engine_url": item.get("url"),
         }
 
-    results = list(await asyncio.gather(*[match_one(i, it) for i, it in enumerate(items)]))
+    def incomplete_audio_item(i: int, item: dict[str, Any], note: str) -> dict[str, Any]:
+        query = f"{item['title']} {item['artist']}".strip()
+        confidence = "multi_hit" if item["max_confidence"] else item["confidence"]
+        return {
+            "index": i + 1,
+            "time": format_timestamp(item["start"]),
+            "start_seconds": item["start"],
+            "end_seconds": item["end"],
+            "query_title": item["title"],
+            "query_artist": item["artist"],
+            "query": query,
+            "recognized_by": "audio_tracklist",
+            "confidence": confidence,
+            "evidence": f"音频指纹（{item['engine'] or '引擎'}），{confidence}；共出现 {len(item['occurrences'])} 次"
+            + (f"：{next_occurrence_text(item['occurrences'])}" if len(item["occurrences"]) > 1 else "")
+            + f"；{note}",
+            "candidates": [],
+            "default_track_id": None,
+            "default_key": None,
+            "platform_info": platform_info_for([], platforms, {p: note for p in platforms}, {}),
+            "occurrences": item["occurrences"],
+            "engine_url": item.get("url"),
+        }
+
+    match_budget: float | None = None
+    if time_budget_seconds is not None and float(time_budget_seconds) > 0:
+        match_budget = max(0.0, float(time_budget_seconds) - (time.monotonic() - phase_started_at))
+    if not items:
+        results = []
+    elif match_budget is None:
+        results = list(await asyncio.gather(*[match_one(i, it) for i, it in enumerate(items)]))
+    else:
+        tasks = [asyncio.create_task(match_one(i, it)) for i, it in enumerate(items)]
+        done, pending = await asyncio.wait(tasks, timeout=match_budget)
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        results = []
+        timed_out = 0
+        failed = 0
+        for i, (item, task) in enumerate(zip(items, tasks)):
+            if task in done and not task.cancelled():
+                exc = task.exception()
+                if exc is None:
+                    results.append(task.result())
+                    continue
+                failed += 1
+                note = f"候选匹配失败：{_short_error(exc)}"
+            else:
+                timed_out += 1
+                note = "音频匹配时间上限已到，未完成候选匹配"
+            results.append(incomplete_audio_item(i, item, note))
+        total_items = len(items)
+        if timed_out:
+            add_warning(
+                f"音频匹配达到 {match_budget:.1f} 秒时间上限，已完成 {total_items - timed_out - failed}/{total_items} 首，"
+                f"其余 {timed_out} 首未完成；可稍后重试或减少抽样段数/改用文字歌单。"
+            )
+        if failed:
+            add_warning(f"音频匹配阶段有 {failed}/{total_items} 首异常，已保留其余歌曲结果；可稍后重试这些歌曲。")
     warnings = platform_warning(platform_errors, platforms)
     if warnings:
         # 不要覆盖前面已写入的覆盖率/失败分段 warning（平台报错只是补充说明）。
@@ -951,21 +1205,19 @@ async def build_audio_single_results(
     cands: list[dict[str, Any]] = []
     platform_errors: dict[str, str] = {}
     details: dict[str, dict[str, Any]] = {}
-    for q in queries[:4]:
+    for q in queries[:6]:
         results = await search_all_platforms(
             q, platforms, limit=5, platform_errors=platform_errors, platform_details=details
         )
         for cc in results:
             if cc["track_id"] and all(x["key"] != cc["key"] for x in cands):
-                cc["searched_query"] = q
+                # 内层 search_all_platforms 可能做了清洗/改写查询词，保留其记录的实际检索词。
+                cc.setdefault("searched_query", q)
                 cands.append(cc)
-        if len(cands) >= 15:
-            break
-    warnings = platform_warning(platform_errors, platforms)
-    if warnings:
-        update_job(job_id, warnings=warnings)
-    # 如果搜索接口没有结果，用指纹引擎给出的网易云曲目兜底（仅在选择了网易云时）
-    if not cands and "netease" in platforms:
+    # 精确网易云指纹命中始终优先放在候选最前（选了网易云时），即使其他平台也有结果；
+    # 不能让 QQ 搜索命中把真正的原曲挤到后面或丢掉。
+    exact_audio: list[dict[str, Any]] = []
+    if "netease" in platforms:
         for c in report.get("fingerprint_candidates") or []:
             if c.get("source") == "ncm" and str(c.get("track_id") or "").isdigit():
                 candidate = clean_candidate({
@@ -976,8 +1228,20 @@ async def build_audio_single_results(
                     "duration_ms": 0,
                     "fee": 0,
                 }, "netease")
-                if all(x["key"] != candidate["key"] for x in cands):
-                    cands.append(candidate)
+                if all(x["key"] != candidate["key"] for x in exact_audio):
+                    exact_audio.append(candidate)
+    if exact_audio:
+        exact_keys = {c["key"] for c in exact_audio}
+        cands = exact_audio + [c for c in cands if c["key"] not in exact_keys]
+    found_platforms = {c.get("platform") for c in cands}
+    platform_errors = {p: e for p, e in platform_errors.items() if p not in found_platforms}
+    warnings = platform_warning(platform_errors, platforms)
+    if warnings and job_id in JOBS:
+        existing = list(JOBS[job_id].get("warnings") or [])
+        for warning in warnings:
+            if warning not in existing:
+                existing.append(warning)
+        update_job(job_id, warnings=existing)
 
     source = report.get("source") or {}
     winner = report.get("winner") or {}
@@ -1056,11 +1320,22 @@ async def _timed(awaitable: Any, seconds: float, label: str) -> Any:
         raise RuntimeError(f"{label}超时（超过 {seconds:.0f} 秒），任务已自动停止，请重试或改用文字歌单。") from exc
 
 
-async def _execute_job(job_id: str, started: float) -> None:
+class _NoJobSlot:
+    """已拿到任务槽的调用方使用，避免在 _execute_job 内重复 acquire 造成自锁。"""
+
+    async def __aenter__(self) -> "_NoJobSlot":
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> bool:
+        return False
+
+
+async def _execute_job(job_id: str, started: float, acquire_slot: bool = True) -> None:
     job = JOBS[job_id]
     platforms = normalize_platforms(job.get("platforms"))
     platform_names = " / ".join(PLATFORM_SHORT_NAMES[p] for p in platforms)
-    async with JOB_SEMAPHORE:
+    slot = JOB_SEMAPHORE if acquire_slot else _NoJobSlot()
+    async with slot:
         update_job(job_id, status="running", stage="fetching", message="正在获取 B 站视频信息…", progress=2)
         info = await _timed(fetch_video_info(job["input"]), 25, "获取视频信息")
         video = {
@@ -1176,9 +1451,20 @@ async def _execute_job(job_id: str, started: float) -> None:
             songs = parsed["songs"]
             parsed_label = parsed.get("source_label") or "视频文字"
             update_job(job_id, progress=12, stage="matching", message=f"从「{parsed_label}」解析到 {len(songs)} 首歌，正在匹配 {platform_names}…")
-            results = await _timed(build_text_results(job_id, parsed, video, platforms), 150, "文字歌单匹配")
+            budget_token = _TEXT_PHASE_BUDGET.set(140.0)
+            try:
+                # 文字匹配内部 140s 收尾保留已完成的歌，外层 150s 只是最后保险。
+                results = await _timed(build_text_results(job_id, parsed, video, platforms), 150, "文字歌单匹配")
+            finally:
+                _TEXT_PHASE_BUDGET.reset(budget_token)
             done_message = f"完成：从「{parsed_label}」解析到 {len(results)} 首歌，已匹配 {platform_names} 候选"
             warnings = list(job.get("warnings") or [])
+            missing_count = sum(1 for item in results if not item.get("candidates"))
+            if requested_mode == "smart" and results and 0 < missing_count < len(results):
+                warnings.append(
+                    f"智能模式提示：文字歌单有 {missing_count}/{len(results)} 首未匹配到候选；已保留文字匹配结果，"
+                    "可对未匹配歌曲点「搜其他版本」，或改用音频识别重试。"
+                )
             # 智能模式兜底：文字歌单解析出来了却一首都没匹配到候选，自动改用音频识别，
             # 避免“输入 BV 后识别不到歌”只能靠用户手动切换音频模式。
             if requested_mode == "smart" and not any(item.get("candidates") for item in results):
@@ -1233,8 +1519,15 @@ async def _execute_job(job_id: str, started: float) -> None:
 async def _run_job(job_id: str) -> None:
     job = JOBS[job_id]
     started = time.time()
+    update_job(job_id, message="排队中，等待空闲任务槽…")
     try:
-        await asyncio.wait_for(_execute_job(job_id, started), timeout=JOB_TIMEOUT_SECONDS)
+        async with JOB_SEMAPHORE:
+            # 任务总超时只计算真正开始执行后的时间，排队等待不挤占识别/匹配预算。
+            started = time.time()
+            await asyncio.wait_for(
+                _execute_job(job_id, started, acquire_slot=False),
+                timeout=JOB_TIMEOUT_SECONDS,
+            )
     except asyncio.CancelledError:
         elapsed = round(time.time() - started, 1)
         update_job(
@@ -1265,7 +1558,12 @@ async def _run_job(job_id: str) -> None:
         print(f"[job {job_id}] TIMEOUT after {elapsed}s")
     except Exception as exc:
         elapsed = round(time.time() - started, 1)
-        reason = str(exc).strip() or repr(exc)
+        raw_reason = str(exc).strip()
+        reason = raw_reason or repr(exc)
+        # 有些底层异常只带了阶段前缀（例如“下载音频失败：”）却没有原因，直接拼到
+        # “识别失败：”后面会变成用户看不懂的空白冒号；补一句可操作的兜底说明。
+        if raw_reason.endswith(("：", ":")):
+            reason = raw_reason + "未返回具体原因，请检查网络后重试。"
         update_job(job_id, status="error", stage="error", error=reason, message=f"识别失败：{reason}", elapsed_seconds=elapsed, finished_at=now_text())
         save_history(job)
         print(f"[job {job_id}] ERROR: {exc}")
@@ -1503,13 +1801,27 @@ async def analyze(req: AnalyzeRequest) -> dict[str, Any]:
     return {"job_id": job_id, "bvid": bvid}
 
 
+def _job_history_path(job_id: str) -> Path:
+    """只允许真实的任务 ID，并确保历史文件位于 HISTORY_DIR 内。"""
+    if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", job_id):
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+    try:
+        history_root = HISTORY_DIR.resolve()
+        history = (HISTORY_DIR / f"{job_id}.json").resolve()
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期") from exc
+    if history.parent != history_root:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+    return history
+
+
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str) -> dict[str, Any]:
+    history = _job_history_path(job_id)
     job = JOBS.get(job_id)
     if job:
         return job_public_view(job)
-    history = HISTORY_DIR / f"{job_id}.json"
-    if history.exists():
+    if history.is_file():
         return read_json(history, {})
     raise HTTPException(status_code=404, detail="任务不存在或已过期")
 
@@ -1517,10 +1829,10 @@ async def get_job(job_id: str) -> dict[str, Any]:
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str) -> dict[str, Any]:
     """取消排队或进行中的识别任务；已完成的任务原样返回。"""
+    history = _job_history_path(job_id)
     job = JOBS.get(job_id)
     if not job:
-        history = HISTORY_DIR / f"{job_id}.json"
-        if history.exists():
+        if history.is_file():
             return read_json(history, {})
         raise HTTPException(status_code=404, detail="任务不存在或已过期")
     if job.get("status") in ("done", "error", "cancelled"):
@@ -1569,6 +1881,7 @@ async def parse_text(req: dict[str, Any]) -> dict[str, Any]:
                 title=s["title"],
                 artist=artist,
                 platform_details=details,
+                expand_queries=True,
             )
         return {
             "index": i + 1,
@@ -1609,7 +1922,13 @@ async def search_api(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     platform_errors: dict[str, str] = {}
-    results = await search_all_platforms(q, selected, limit=limit, platform_errors=platform_errors)
+    results = await search_all_platforms(
+        q,
+        selected,
+        limit=limit,
+        platform_errors=platform_errors,
+        expand_queries=True,
+    )
     return {
         "results": results,
         "platforms": selected,
@@ -1700,7 +2019,7 @@ async def netease_save(req: SaveRequest) -> dict[str, Any]:
         return result
 
     try:
-        return await asyncio.wait_for(do_save(), timeout=40)
+        return await do_save()
     except HTTPException:
         raise
     except asyncio.TimeoutError as exc:
@@ -1795,7 +2114,7 @@ async def qq_save(req: SaveRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="没有选中任何歌曲")
     playlist_id, new_name = _save_request_options(req)
     try:
-        return await asyncio.wait_for(qq_client.save_tracks(tracks, playlist_id, new_name), timeout=40)
+        return await qq_client.save_tracks(tracks, playlist_id, new_name)
     except asyncio.TimeoutError as exc:
         raise HTTPException(status_code=504, detail="保存到 QQ 音乐超时，请检查网络或稍后重试") from exc
     except Exception as exc:
@@ -1844,7 +2163,7 @@ async def kugou_save(req: SaveRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="没有选中任何歌曲")
     playlist_id, new_name = _save_request_options(req)
     try:
-        return await asyncio.wait_for(kugou_client.save_tracks(tracks, playlist_id, new_name), timeout=40)
+        return await kugou_client.save_tracks(tracks, playlist_id, new_name)
     except asyncio.TimeoutError as exc:
         raise HTTPException(status_code=504, detail="保存到酷狗概念版超时，请检查网络或稍后重试") from exc
     except Exception as exc:
@@ -1910,16 +2229,11 @@ async def history_list(platform: str | None = Query(default=None)) -> dict[str, 
 
 @app.get("/api/image")
 async def image_proxy(url: str = Query(min_length=8, max_length=2000)) -> Response:
-    if not re.match(r"^https?://", url):
-        raise HTTPException(status_code=400, detail="无效的图片地址")
     try:
-        host = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0].lower()
-        if not any(host == d or host.endswith("." + d) for d in ("hdslb.com", "biliimg.com", "bilibili.com")):
-            raise HTTPException(status_code=400, detail="仅支持代理 B 站图片")
         content, content_type = await fetch_image_bytes(url)
         return Response(content=content, media_type=content_type or "image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
-    except HTTPException:
-        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=404, detail=f"图片获取失败: {exc}") from exc
 
