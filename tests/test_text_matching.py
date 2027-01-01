@@ -176,6 +176,16 @@ class ArtistParsingTests(unittest.TestCase):
         self.assertEqual(_artist_score("冯沁苑", "冯沁苑(Cover 周杰伦)", "起风了"), 1.0)
         self.assertEqual(_artist_score("薛之谦", "冯沁苑(买辣椒也用券)", "起风了"), 0.0)
 
+    def test_version_annotation_does_not_count_as_singer(self) -> None:
+        # 歌名括号里的“(Cover 周杰伦)”只说明原作，不能替候选歌手冯沁苑洗成周杰伦。
+        self.assertEqual(_artist_score("周杰伦", "冯沁苑", "起风了 (Cover 周杰伦)"), 0.0)
+        cover = {"name": "起风了 (Cover 周杰伦)", "artists": "冯沁苑"}
+        original = {"name": "起风了", "artists": "周杰伦"}
+        self.assertEqual(candidate_relevance(original, "起风了", "周杰伦"), 4.0)
+        self.assertLess(candidate_relevance(cover, "起风了", "周杰伦"), 3.0)
+        # 普通括号仍保留为歌手线索，避免修翻唱标注时误伤内嵌歌手写法。
+        self.assertGreater(_artist_score("梁静茹", "影克", "不是我不明白（梁静茹 / 卢广仲）"), 0.0)
+
 
 class CandidateRelevanceTests(unittest.TestCase):
     def test_short_title_ai_matches_exact_titles_only(self) -> None:
@@ -226,6 +236,60 @@ class CandidateRelevanceTests(unittest.TestCase):
                 candidate = {"name": "AI", "artists": raw}
                 self.assertIsNotNone(candidate_relevance(candidate, "AI", "薛之谦"))
 
+    def test_real_playlist_titles_artists_and_album_brackets(self) -> None:
+        cases = [
+            ({"name": "小尖尖", "artists": "韩红 / 薛之谦"}, "小尖尖", "韩红 / 薛之谦（天外来物）"),
+            ({"name": "高尚", "artists": "薛之谦"}, "高尚", "薛之谦（渡 The Crossing）"),
+            ({"name": "刻在我心底的名字", "artists": "卢广仲"}, "刻在我心底的名字", "卢广仲"),
+            ({"name": "几分之几", "artists": "卢广仲"}, "几分之几", "卢广仲"),
+            ({"name": "不是我不明白", "artists": "卢广仲 / 梁静茹"}, "不是我不明白", "梁静茹 / 卢广仲"),
+            ({"name": "AI", "artists": "薛之谦"}, "AI", "薛之谦"),
+        ]
+        for candidate, title, artist in cases:
+            with self.subTest(title=title, artist=artist):
+                self.assertEqual(candidate_relevance(candidate, title, artist), 4.0)
+
+    def test_ost_subtitles_feat_and_ampersand_artists(self) -> None:
+        cases = [
+            (
+                {"name": "光年之外 - 电影《太空旅客》中国区主题曲", "artists": "G.E.M. 邓紫棋"},
+                "光年之外",
+                "邓紫棋",
+            ),
+            (
+                {"name": "刻在我心底的名字（电影《刻在你心底的名字》主题曲）", "artists": "卢广仲"},
+                "刻在我心底的名字",
+                "卢广仲",
+            ),
+            ({"name": "小尖尖（feat. 韩红）", "artists": "薛之谦"}, "小尖尖", "薛之谦"),
+            ({"name": "小尖尖", "artists": "薛之谦 feat. 韩红"}, "小尖尖", "韩红 / 薛之谦"),
+            ({"name": "不是我不明白", "artists": "卢广仲 & 梁静茹"}, "不是我不明白", "梁静茹 / 卢广仲"),
+        ]
+        for candidate, title, artist in cases:
+            with self.subTest(title=title, artist=artist):
+                self.assertEqual(candidate_relevance(candidate, title, artist), 4.0)
+
+    def test_traditional_titles_and_artists_convert_before_comparing(self) -> None:
+        self.assertEqual(title_keys("幾分之幾"), ["几分之几"])
+        self.assertEqual(title_keys("後來的我們"), ["后来的我们"])
+        self.assertEqual(_artist_parts("盧廣仲"), ["卢广仲"])
+        traditional = {"name": "幾分之幾", "artists": "盧廣仲"}
+        simplified = {"name": "几分之几", "artists": "卢广仲"}
+        self.assertEqual(candidate_relevance(traditional, "几分之几", "卢广仲"), 4.0)
+        self.assertEqual(candidate_relevance(simplified, "幾分之幾", "盧廣仲"), 4.0)
+        # 繁体归一化不能把多字的错误歌名近似匹配成另一首歌。
+        self.assertIsNone(candidate_relevance(simplified, "幾分幾之幾", "盧廣仲"))
+
+    def test_collaboration_requires_the_named_artist_order_independent(self) -> None:
+        title, artist = "不是我不明白", "梁静茹 / 卢广仲"
+        official = {"name": "不是我不明白", "artists": "卢广仲 & 梁静茹"}
+        partial = {"name": "不是我不明白", "artists": "梁静茹 / 张杰"}
+        wrong = {"name": "不是我不明白", "artists": "影克"}
+        self.assertEqual(candidate_relevance(official, title, artist), 4.0)
+        self.assertLess(candidate_relevance(partial, title, artist), 4.0)
+        self.assertIsNone(candidate_relevance(wrong, title, artist))
+        self.assertIsNotNone(candidate_relevance(wrong, title, artist, relaxed=True))
+
     def test_candidate_name_with_embedded_artist(self) -> None:
         self.assertEqual(
             candidate_relevance({"name": "AI - 薛之谦", "artists": "薛之谦"}, "AI", "薛之谦"),
@@ -246,6 +310,13 @@ class CandidateRelevanceTests(unittest.TestCase):
         self.assertIsNotNone(candidate_relevance({"name": "高尚", "artists": "薛之谦"}, "高尚 薛之谦", ""))
         self.assertIsNotNone(candidate_relevance({"name": "高尚", "artists": "薛之谦 / 韩红"}, "高尚 薛之谦", ""))
         self.assertIsNone(candidate_relevance({"name": "高尚", "artists": "韩红"}, "高尚 薛之谦", ""))
+
+    def test_target_title_with_embedded_artist_and_album_bracket(self) -> None:
+        candidate = {"name": "小尖尖", "artists": "韩红 / 薛之谦"}
+        for title in ("小尖尖 薛之谦（天外来物）", "小尖尖 - 韩红 / 薛之谦（天外来物）"):
+            with self.subTest(title=title):
+                self.assertEqual(candidate_relevance(candidate, title, ""), 3.25)
+        self.assertIsNone(candidate_relevance({"name": "高尚", "artists": "薛之谦"}, "小尖尖 薛之谦（天外来物）", ""))
 
     def test_cjk_title_with_latin_subtitle_matches_base_title(self) -> None:
         # 曲库只登记「渡」；目标写法是「渡 The Crossing」时不能把正确候选过滤掉。
@@ -281,11 +352,73 @@ class CandidateRelevanceTests(unittest.TestCase):
         self.assertEqual(candidate_relevance(candidates[1], "起风了", "买辣椒也用券"), 4.0)
         self.assertLess(candidate_relevance(candidates[0], "起风了", "买辣椒也用券"), 4.0)
 
+    def test_original_outranks_version_variants_and_wrong_artist_cover(self) -> None:
+        candidates = [
+            {"name": "小尖尖 (AI版)", "artists": "韩红 / 薛之谦"},
+            {"name": "小尖尖 (翻唱)", "artists": "韩红 / 薛之谦"},
+            {"name": "小尖尖", "artists": "Kc"},
+            {"name": "小尖尖 (Cover 薛之谦)", "artists": "Kc"},
+            {"name": "小尖尖", "artists": "韩红 / 薛之谦"},
+            {"name": "小尖尖 (伴奏)", "artists": "韩红 / 薛之谦"},
+        ]
+        original = candidates[4]
+        ranked = rank_candidates(candidates, "小尖尖", "韩红 / 薛之谦")
+        self.assertEqual(ranked[0], original)
+        self.assertEqual(ranked[-1], candidates[3])
+        self.assertNotIn(candidates[2], ranked)
+        for variant in (candidates[0], candidates[1], candidates[5]):
+            with self.subTest(variant=variant["name"]):
+                self.assertLess(candidate_relevance(variant, "小尖尖", "韩红 / 薛之谦"), 4.0)
+        self.assertLess(candidate_relevance(candidates[3], "小尖尖", "韩红 / 薛之谦"), 3.0)
+
+    def test_requested_live_version_outranks_studio_recording(self) -> None:
+        candidates = [
+            {"name": "像风一样", "artists": "薛之谦"},
+            {"name": "像风一样 (Live)", "artists": "Kc"},
+            {"name": "像风一样 (Live)", "artists": "薛之谦"},
+        ]
+        title, artist = "像风一样（Live）", "薛之谦"
+        ranked = rank_candidates(candidates, title, artist)
+        self.assertEqual(ranked[0], candidates[2])
+        self.assertLess(candidate_relevance(candidates[0], title, artist), 4.0)
+        self.assertLess(candidate_relevance(candidates[1], title, artist), 4.0)
+
     def test_build_search_queries(self) -> None:
         self.assertEqual(build_search_queries("AI", ""), ["AI"])
         self.assertEqual(build_search_queries("小尖尖", "薛之谦")[0], "小尖尖 薛之谦")
         queries = build_search_queries("像风一样（Live）", "", "像风一样（Live）")
         self.assertEqual(len(queries), len({q.lower() for q in queries}))
+
+    def test_real_tracklist_search_queries_put_clean_fallback_second(self) -> None:
+        cases = [
+            ("小尖尖", "韩红 / 薛之谦（天外来物）", "小尖尖 - 韩红 / 薛之谦（天外来物）", ["小尖尖 韩红 薛之谦", "小尖尖"]),
+            ("高尚", "薛之谦（渡 The Crossing）", "高尚 - 薛之谦（渡 The Crossing）", ["高尚 薛之谦", "高尚"]),
+            ("刻在我心底的名字", "卢广仲", "刻在我心底的名字 - 卢广仲", ["刻在我心底的名字 卢广仲", "刻在我心底的名字"]),
+            ("几分之几", "卢广仲", "几分之几 - 卢广仲", ["几分之几 卢广仲", "几分之几"]),
+            ("不是我不明白", "梁静茹 / 卢广仲", "不是我不明白 - 梁静茹 / 卢广仲", ["不是我不明白 梁静茹 卢广仲", "不是我不明白"]),
+            ("AI", "薛之谦", "AI - 薛之谦", ["AI 薛之谦", "AI"]),
+        ]
+        for title, artist, raw, expected in cases:
+            with self.subTest(title=title):
+                queries = build_search_queries(title, artist, raw)
+                self.assertEqual(queries[:2], expected)
+                self.assertEqual(len(queries), len({q.lower() for q in queries}))
+        live_queries = build_search_queries("小尖尖（Live）", "薛之谦", "")
+        self.assertEqual(live_queries[0], "小尖尖(Live) 薛之谦")
+        self.assertIn("小尖尖", live_queries)
+
+    def test_search_queries_remove_artist_roles_placeholders_and_ost_credits(self) -> None:
+        cases = {
+            "歌手：薛之谦": "小尖尖 薛之谦",
+            "演唱：韩红 / 薛之谦": "小尖尖 韩红 薛之谦",
+            "Unknown Artist / 薛之谦": "小尖尖 薛之谦",
+            "卢广仲 电影主题曲": "小尖尖 卢广仲",
+            "卢广仲（电影《刻在我心底的名字》主题曲）": "小尖尖 卢广仲",
+            "电影主题曲 / 卢广仲": "小尖尖 卢广仲",
+        }
+        for artist, expected in cases.items():
+            with self.subTest(artist=artist):
+                self.assertEqual(build_search_queries("小尖尖", artist), [expected, "小尖尖"])
 
 
 class ParseFromVideoTests(unittest.TestCase):
