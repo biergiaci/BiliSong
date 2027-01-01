@@ -62,7 +62,7 @@
           <button class="btn subtle" id="pasteBtn" title="从剪贴板读取">粘贴</button>
           <button class="btn primary" id="startBtn" disabled>开始识歌 <span>→</span></button>
         </div>
-        <div class="hint" id="modeHint">智能模式：优先解析歌单文字并匹配所选平台；没有文字时才用音频抽样兜底，长视频会自动加密。</div>
+        <div class="hint" id="modeHint">智能模式：优先解析歌单文字并匹配所选平台；没有文字歌单、或歌单文字在所选平台都匹配不到候选时，会自动改用音频识别兜底，长视频会自动加密。</div>
         <div class="match-platforms" role="group" aria-label="匹配平台">
           <span>匹配平台</span>
           <label><input type="checkbox" data-match-platform="netease" checked /> 网易云音乐</label>
@@ -143,7 +143,7 @@
   <!-- 登录弹窗 -->
   <div class="modal-backdrop" id="loginModal" aria-hidden="true">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
-      <button class="modal-close" data-close="loginModal">×</button>
+<button class="modal-close" aria-label="关闭" data-close="loginModal">×</button>
       <h3 id="loginTitle">连接音乐账号</h3>
       <div class="modal-tabs" id="loginPlatformTabs">
         <button class="active" data-login-platform="netease">网易云音乐</button>
@@ -182,7 +182,7 @@
   <!-- 保存到音乐歌单弹窗 -->
   <div class="modal-backdrop" id="saveModal" aria-hidden="true">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="saveTitle">
-      <button class="modal-close" data-close="saveModal">×</button>
+<button class="modal-close" aria-label="关闭" data-close="saveModal">×</button>
       <h3 id="saveTitle">保存到音乐歌单</h3>
       <div id="saveBody">
         <div class="modal-tabs" id="savePlatformTabs">
@@ -227,12 +227,13 @@
   <!-- 搜索其他版本弹窗 -->
   <div class="modal-backdrop" id="searchModal" aria-hidden="true">
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="searchTitle">
-      <button class="modal-close" data-close="searchModal">×</button>
+<button class="modal-close" aria-label="关闭" data-close="searchModal">×</button>
       <h3 id="searchTitle">搜索其他版本</h3>
       <div class="search-row">
         <input class="text-input" id="searchInput" placeholder="输入歌名 歌手，例如：你听得到 周杰伦" />
         <button class="btn primary small" id="searchGoBtn">搜索</button>
       </div>
+      <p class="tiny-note" id="searchPlatformsHint">本次只搜索：识歌页当前勾选的匹配平台。可在识歌页「匹配平台」调整后重开本窗口；每个结果都会标明所属平台。</p>
       <div id="searchResults" class="search-results"></div>
     </div>
   </div>
@@ -240,7 +241,7 @@
   <!-- 手动粘贴歌单文字 -->
   <div class="modal-backdrop" id="textModal" aria-hidden="true">
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="textTitle">
-      <button class="modal-close" data-close="textModal">×</button>
+<button class="modal-close" aria-label="关闭" data-close="textModal">×</button>
       <h3 id="textTitle">手动粘贴歌单文字</h3>
       <p class="tiny-note">每行一首，可带时间戳；例如：<code>0:00 歌名 - 歌手</code>。</p>
       <textarea id="manualText" rows="7" spellcheck="false" placeholder="0:00 天真的橡皮 - 歌手&#10;4:22 星星和我们 - 歌手"></textarea>

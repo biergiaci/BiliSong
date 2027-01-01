@@ -51,6 +51,11 @@
     saveSeq: 0,
     searchIndex: null,
     searchResults: [],
+    searchSeq: 0,
+    parseSeq: 0,
+    openHistorySeq: 0,
+    historyListSeq: 0,
+    loginSeq: 0,
     historyLoaded: false,
     historyPlatform: "all",
     mobileUrl: "",
@@ -58,9 +63,21 @@
   };
 
   const MODE_HINTS = {
-    smart: "智能模式：优先解析歌单文字并匹配所选平台；没有文字时才用音频抽样兜底，长视频会自动加密。",
+    smart: "智能模式：优先解析歌单文字并匹配所选平台；没有文字歌单、或歌单文字在所选平台都匹配不到候选时，会自动改用音频识别兜底，长视频会自动加密。",
     text: "文字歌单：只从简介、置顶评论、热评、分P标题里解析歌单；找不到会提示，不下载音频。",
     audio: "音频识别：按所选扫描强度和识别策略识别视频音频，短/中视频最多 6/12/18 段，长视频会自动加密。适合简介和评论里没有歌单的视频。",
+  };
+
+  const STAGE_LABELS = {
+    queued: "排队中",
+    fetching: "读取视频",
+    parsing: "解析歌单",
+    recognizing: "音频识别",
+    matching: "匹配歌曲",
+    fetching_video: "读取视频",
+    done: "完成",
+    cancelled: "已取消",
+    error: "识别失败",
   };
 
   const PLATFORMS = {
@@ -213,23 +230,46 @@
   function openModal(id) {
     const modal = $(id);
     if (!modal) return;
+    const opener = document.activeElement;
     modal.classList.add("open");
     modal.setAttribute("aria-hidden", "false");
     document.body.classList.add("modal-open");
+    if (!modal.hasAttribute("tabindex")) modal.setAttribute("tabindex", "-1");
+    if (opener && opener !== document.body && typeof opener.focus === "function") {
+      modal._returnFocus = opener;
+    }
+    if (typeof modal.focus === "function") {
+      try { modal.focus({ preventScroll: true }); } catch (err) { modal.focus(); }
+    }
   }
 
   function closeModal(id) {
     const modal = $(id);
     if (!modal) return;
+    const opener = modal._returnFocus;
+    modal._returnFocus = null;
     modal.classList.remove("open");
     modal.setAttribute("aria-hidden", "true");
+    if (id === "searchModal") state.searchSeq += 1;
+    if (id === "textModal") {
+      state.parseSeq += 1;
+      const parseBtn = $("parseTextBtn");
+      if (parseBtn) {
+        parseBtn.disabled = false;
+        parseBtn.textContent = "解析并匹配";
+      }
+    }
     if (id === "loginModal") {
+      state.loginSeq += 1;
       stopQr();
       state.afterLogin = null;
       state.pendingSaveMode = null;
     }
     if (!document.querySelector(".modal-backdrop.open")) {
       document.body.classList.remove("modal-open");
+    }
+    if (opener && opener.isConnected !== false && typeof opener.focus === "function") {
+      try { opener.focus({ preventScroll: true }); } catch (err) { /* the opener may be gone */ }
     }
   }
 
@@ -343,6 +383,10 @@
   }
 
   async function startQrLogin() {
+    if (!$("loginModal") || !$("loginModal").classList.contains("open")) {
+      stopQr();
+      return;
+    }
     stopQr();
     const token = state.qr.token;
     const platform = state.platform;
@@ -357,7 +401,7 @@
     $("refreshQrBtn").disabled = true;
     try {
       const data = await api(`/api/${platform}/qr`, { method: "POST" });
-      if (token !== state.qr.token || platform !== state.platform) return;
+      if (token !== state.qr.token || platform !== state.platform || !$("loginModal").classList.contains("open")) return;
       const key = data.unikey || data.key;
       if (!data.qr_base64 || !key) throw new Error("登录接口没有返回完整二维码");
       img.src = data.qr_base64;
@@ -365,7 +409,7 @@
       $("qrStatus").textContent = data.message || info.qrHint;
       state.qr.timer = setTimeout(() => pollQr(key, token, platform), 1600);
     } catch (err) {
-      if (token !== state.qr.token) return;
+      if (token !== state.qr.token || !$("loginModal").classList.contains("open")) return;
       wait.hidden = false;
       wait.textContent = "二维码生成失败，请点击刷新";
       $("loginError").textContent = err.message;
@@ -375,11 +419,11 @@
   }
 
   async function pollQr(unikey, token, platform = state.platform) {
-    if (token !== state.qr.token || platform !== state.platform) return;
+    if (token !== state.qr.token || platform !== state.platform || !$("loginModal").classList.contains("open")) return;
     state.qr.timer = null;
     try {
       const data = await api(`/api/${platform}/qr/${encodeURIComponent(unikey)}`);
-      if (token !== state.qr.token || platform !== state.platform) return;
+      if (token !== state.qr.token || platform !== state.platform || !$("loginModal").classList.contains("open")) return;
       if (data.status === "confirmed") {
         await completeLogin(platform);
         return;
@@ -394,13 +438,14 @@
       $("qrStatus").textContent = data.message || platformInfo(platform).qrHint;
       state.qr.timer = setTimeout(() => pollQr(unikey, token, platform), 1800);
     } catch (err) {
-      if (token !== state.qr.token) return;
+      if (token !== state.qr.token || !$("loginModal").classList.contains("open")) return;
       $("loginError").textContent = err.message;
       state.qr.timer = setTimeout(() => pollQr(unikey, token, platform), 3000);
     }
   }
 
   async function completeLogin(platform = state.platform) {
+    const seq = state.loginSeq;
     const next = state.afterLogin;
     const pendingMode = state.pendingSaveMode;
     state.afterLogin = null;
@@ -408,7 +453,9 @@
     stopQr();
     if (PLATFORMS[platform]) state.platform = platform;
     await refreshAccount(true, state.platform);
+    if (seq !== state.loginSeq || !$("loginModal").classList.contains("open")) return;
     await refreshAllAccounts(true);
+    if (seq !== state.loginSeq || !$("loginModal").classList.contains("open")) return;
     updateAccountUI();
     const info = platformInfo();
     if (next === "save") {
@@ -423,10 +470,12 @@
 
   async function openLoginModal(platform = null) {
     if (platform && PLATFORMS[platform]) state.platform = platform;
+    const seq = ++state.loginSeq;
     openModal("loginModal");
     updatePlatformChrome();
     $("loginError").textContent = "";
     await refreshAllAccounts(true);
+    if (seq !== state.loginSeq || !$("loginModal").classList.contains("open")) return;
     updateAccountUI();
     if (!state.account.logged_in) {
       switchLoginTab("qr");
@@ -438,10 +487,12 @@
   async function switchLoginPlatform(platform) {
     if (!PLATFORMS[platform]) return;
     state.platform = platform;
+    const seq = ++state.loginSeq;
     stopQr();
     $("loginError").textContent = "";
     updateAccountUI();
     await refreshAccount(true);
+    if (seq !== state.loginSeq || !$("loginModal").classList.contains("open")) return;
     updateAccountUI();
     if (!$("loginModal").classList.contains("open")) return;
     if (state.account.logged_in) {
@@ -459,7 +510,11 @@
     $("loginPaneQr").hidden = which !== "qr";
     $("loginPaneCookie").hidden = which !== "cookie";
     if (which === "qr") {
-      if (!state.account.logged_in) startQrLogin();
+      if (!$("loginModal").classList.contains("open")) {
+        stopQr();
+      } else if (!state.account.logged_in) {
+        startQrLogin();
+      }
     } else {
       stopQr();
     }
@@ -552,15 +607,22 @@
   // -------------------------------------------------------------------------
   async function loadHistory() {
     updatePlatformFilters("[data-history-filter]", "historyFilter", state.historyPlatform);
+    const seq = ++state.historyListSeq;
+    const platform = state.historyPlatform;
     try {
-      const suffix = state.historyPlatform && state.historyPlatform !== "all"
-        ? "?platform=" + encodeURIComponent(state.historyPlatform)
+      const suffix = platform && platform !== "all"
+        ? "?platform=" + encodeURIComponent(platform)
         : "";
       const data = await api("/api/history" + suffix);
+      if (seq !== state.historyListSeq || platform !== state.historyPlatform) return;
       state.historyLoaded = true;
       renderHistory(data.items || []);
     } catch (err) {
-      $("historyArea").innerHTML = `<div class="job-error">加载历史记录失败：${esc(err.message)}</div>`;
+      if (seq !== state.historyListSeq || platform !== state.historyPlatform) return;
+      const detail = normalizeDiagnosticText(err && err.message);
+      $("historyArea").innerHTML = `<div class="job-error">${esc(detail
+        ? "加载历史记录失败：" + detail
+        : "加载历史记录失败，服务端未返回具体原因，请稍后重试。")}</div>`;
     }
   }
 
@@ -589,8 +651,9 @@
         ? item.platform_names
         : (Array.isArray(item.platforms) ? item.platforms : ["netease"]).map((platform) => platformInfo(platform).name);
       const platformHtml = `<div class="history-platforms">${platformNames.map((name) => `<span class="chip platform">${esc(name)}</span>`).join("")}</div>`;
+      const historyError = isError ? extractJobError(item).reason : "";
       const subtitle = isError
-        ? `<div class="history-meta error"><span class="status-dot error"></span><span>失败：${esc(trimText(item.error || "未知错误", 80))}</span></div>`
+        ? `<div class="history-meta error"><span class="status-dot error"></span><span>失败：${esc(trimText(historyError, 80))}</span></div>`
         : isCancelled
         ? `<div class="history-meta"><span class="status-dot cancelled"></span><span>${esc(item.finished_at || item.created_at || "")} · 已手动取消</span></div>`
         : `<div class="history-meta"><span class="status-dot"></span><span>${esc(item.finished_at || item.created_at || "")}${item.parse_source ? " · " + esc(item.parse_source) : ""}</span></div>`;
@@ -616,10 +679,13 @@
       showToast("当前有识别任务正在进行，请等它完成后再查看历史记录", true);
       return;
     }
+    const seq = ++state.openHistorySeq;
+    const token = state.jobToken;
     try {
       const job = await api("/api/jobs/" + encodeURIComponent(id));
+      if (state.busy || token !== state.jobToken || seq !== state.openHistorySeq) return;
       if (job.status === "error") {
-        showToast("这条记录识别失败：" + (job.error || job.message || "未知错误"), true);
+        showToast("这条记录识别失败：" + trimText(extractJobError(job).reason, 72), true);
         return;
       }
       if (job.status === "cancelled") {
@@ -650,7 +716,8 @@
         if (area && area.firstChild) area.scrollIntoView({ behavior: "smooth", block: "start" });
       }, 60);
     } catch (err) {
-      showToast(err.message, true);
+      if (state.busy || token !== state.jobToken || seq !== state.openHistorySeq) return;
+      showToast(normalizeDiagnosticText(err && err.message) || "加载历史记录失败，请稍后重试", true);
     }
   }
 
@@ -664,17 +731,7 @@
       return;
     }
     const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
-    const stageLabels = {
-      queued: "排队中",
-      fetching: "读取视频",
-      parsing: "解析歌单",
-      recognizing: "音频识别",
-      matching: "匹配歌曲",
-      fetching_video: "读取视频",
-      done: "完成",
-      cancelled: "已取消",
-    };
-    const stage = stageLabels[job.stage] || "处理中";
+    const stage = STAGE_LABELS[job.stage] || "处理中";
     area.innerHTML = `<div class="job-card">
       <div class="job-head">
         <div class="job-title"><span class="spinner"></span><span>正在识歌${job.bvid ? " · " + esc(job.bvid) : ""}</span></div>
@@ -683,7 +740,7 @@
           <button class="btn subtle small" data-action="cancel-job">取消任务</button>
         </div>
       </div>
-      <div class="job-msg">${esc(job.message || "处理中…")}</div>
+      <div class="job-msg">${esc(normalizeDiagnosticText(job.message) || "处理中…")}</div>
       <div class="progress-track"><div class="progress-bar" style="width:${progress}%"></div></div>
       <div class="job-note">${isStandaloneApp
         ? "文字匹配优先；音频兜底会分段均匀抽样，长视频会自动加密。可随时取消，卡住或超时会自动停止，请不要退出应用或锁屏。"
@@ -715,17 +772,150 @@
       state.busy = false;
       state.jobId = null;
       updateStartBtn();
-      renderJobError("识别任务等待超时，已自动停止。上次输入和设置已保留，可调整后重新匹配，或改用文字歌单。");
+      renderJobError("识别任务等待超时，已自动停止。上次输入和设置已保留。", { title: "识别任务超时" });
       showToast("识别任务超时，已自动停止", true);
     }, 500000);
   }
 
-  function renderJobError(message) {
+  const ERROR_REASON_PLACEHOLDERS = new Set([
+    "识别失败", "未知错误", "错误", "失败", "error", "Error", "null", "undefined", "none", "None", "{}", "[]",
+  ]);
+  const ERROR_REASON_GENERIC = /^(?:识别|下载|处理|任务)?(?:失败|错误)[:：]?$/;
+  const ERROR_REASON_PUNCTUATION = /^[\s:：,，;；.。!！?？、\-]+$/;
+
+  function isPlaceholderReason(text) {
+    return !text || ERROR_REASON_PLACEHOLDERS.has(text) || ERROR_REASON_GENERIC.test(text);
+  }
+
+  function normalizeReasonText(value) {
+    if (value === null || value === undefined) return "";
+    if (Array.isArray(value)) {
+      return value.map((item) => normalizeReasonText(item)).filter(Boolean).join("；");
+    }
+    if (typeof value === "object") {
+      for (const key of ["msg", "message", "detail", "error", "reason"]) {
+        const text = normalizeReasonText(value[key]);
+        if (text) return text;
+      }
+      return "";
+    }
+    const text = String(value).replace(/\s+/g, " ").trim();
+    if (!text || ERROR_REASON_PLACEHOLDERS.has(text)) return "";
+    return text;
+  }
+
+  // “下载音频失败：”这类末尾只剩冒号的错误没有可读原因，补上明确说明，避免界面出现裸冒号。
+  function repairDanglingColons(text) {
+    return String(text ?? "").replace(/[:：]\s*(?=$|[；;，,。.、）)\]】])/g, "，未返回具体原因");
+  }
+
+  function normalizeDiagnosticText(value) {
+    const text = normalizeReasonText(value);
+    return text ? repairDanglingColons(text) : "";
+  }
+
+  function extractJobError(source) {
+    const dangling = /[:：]\s*(?=$|[；;，,。.、）)\]】])/;
+    if (source && typeof source === "object" && !Array.isArray(source)) {
+      const candidates = [];
+      for (const key of ["error", "reason", "detail", "message"]) {
+        let text = normalizeReasonText(source[key]);
+        if (!text) continue;
+        text = text.replace(/^识别失败\s*[:：]\s*/, "").trim();
+        if (isPlaceholderReason(text)) continue;
+        if (!candidates.includes(text)) candidates.push(text);
+      }
+      let raw = "";
+      for (const text of candidates) {
+        if (!raw) {
+          raw = text;
+          continue;
+        }
+        const stem = raw.replace(/[:：]\s*$/, "");
+        if (dangling.test(raw) && text.startsWith(stem) && text.length > raw.length) raw = text;
+      }
+      if (raw && ERROR_REASON_PUNCTUATION.test(raw)) raw = "";
+      const stage = normalizeReasonText(source.stage);
+      if (!raw && stage && stage !== "error") {
+        raw = `任务在「${STAGE_LABELS[stage] || stage}」阶段中断`;
+      }
+      const incomplete = !raw || dangling.test(raw);
+      return {
+        reason: repairDanglingColons(raw) || "服务端未返回具体失败原因，请稍后重试。",
+        incomplete,
+        stage,
+      };
+    }
+    let raw = normalizeReasonText(source).replace(/^识别失败\s*[:：]\s*/, "").trim();
+    if (isPlaceholderReason(raw) || ERROR_REASON_PUNCTUATION.test(raw)) raw = "";
+    const incomplete = !raw || dangling.test(raw);
+    return {
+      reason: repairDanglingColons(raw) || "服务端未返回具体失败原因，请稍后重试。",
+      incomplete,
+      stage: "",
+    };
+  }
+
+  function isLoginRelatedError(text) {
+    return /登录|登陆|Cookie|cookie|鉴权|授权|账号|401/.test(String(text || ""));
+  }
+
+  function loginPlatformForText(text) {
+    const raw = String(text || "");
+    if (/QQ\s*音乐|QQ音乐|\bqq\b/i.test(raw)) return "qq";
+    if (/酷狗/.test(raw)) return "kugou";
+    if (/网易云|网易音乐/.test(raw)) return "netease";
+    return PLATFORMS[state.platform] ? state.platform : "netease";
+  }
+
+  function errorHintFor(reason, stage) {
+    const text = `${reason || ""} ${stage || ""}`;
+    if (isLoginRelatedError(text)) {
+      return "平台账号可能未登录或登录已失效，可以点「去登录」重新扫码或登录后再试；已识别出的歌曲不受影响。";
+    }
+    if (/下载音频|音频下载|音轨|音频流/.test(text)) {
+      return "音频没有下载成功，通常是 B 站音频节点暂时不可用或网络波动。可以直接重试；仍失败时改用「文字歌单」或提高抽样强度，并确认视频有可用音轨。";
+    }
+    if (/音频|识别|指纹|听歌识曲|识曲/.test(text)) {
+      return "音频识别服务暂时不可用，可以重试；仍失败时改用「文字歌单」或提高抽样强度。";
+    }
+    if (/超时|timeout|timed out|超过 \d+ 秒/.test(text)) {
+      return "任务等待或请求超时，可以稍后重试；也可以改用「文字歌单」避免下载音频。";
+    }
+    if (/歌单/.test(text) && /没有|未找到|找不到|无法|未解析/.test(text)) {
+      return "没有从视频文字里解析到歌单。可以改用「智能」或「音频识别」重试，或手动粘贴歌单文字。";
+    }
+    return "可以点「重试」按当前输入和设置再试一次；若仍失败，点「调整输入和设置」切换识别方式或匹配平台后再开始识歌。";
+  }
+
+  function renderJobError(source, options = {}) {
     const area = $("jobArea");
-    area.innerHTML = `<div class="job-error">
-      <div>${esc(message)}</div>
-      <div class="job-error-hint">如输入有误，请修改上方输入框；也可以调整识别方式后点击「重新匹配」或「开始识歌」重试。</div>
-      <div style="margin-top:10px"><button class="btn subtle small" data-action="rematch-job">重新匹配</button></div>
+    if (!area) return;
+    const info = extractJobError(source);
+    const input = $("bvInput");
+    const canRetry = options.canRetry !== false && !state.busy && !!String(input ? input.value : "").trim();
+    const context = `${info.reason} ${info.stage}`;
+    const buttons = [];
+    if (isLoginRelatedError(context)) {
+      buttons.push(`<button class="btn subtle small" data-action="open-login" data-platform="${esc(loginPlatformForText(context))}">去登录</button>`);
+    }
+    if (canRetry) {
+      buttons.push('<button class="btn subtle small" data-action="retry-analyze">重试</button>');
+      if (options.canSwitch !== false) {
+        if (state.mode === "audio") {
+          buttons.push('<button class="btn subtle small" data-action="retry-text">改用文字歌单重试</button>');
+        } else {
+          buttons.push('<button class="btn subtle small" data-action="retry-audio">改用音频识别重试</button>');
+        }
+      }
+    }
+    buttons.push('<button class="btn subtle small" data-action="rematch-job">调整输入和设置</button>');
+    const toneClass = options.tone === "cancelled" ? " is-cancelled" : "";
+    area.innerHTML = `<div class="job-error${toneClass}">
+      <div class="job-error-title">${esc(options.title || "识别失败")}</div>
+      <div class="job-error-detail">${esc(info.reason)}</div>
+      <div class="job-error-hint">${esc(options.hint || errorHintFor(info.reason, info.stage))}</div>
+      <div class="job-error-actions">${buttons.join("")}</div>
     </div>`;
     setTimeout(() => {
       if (area.firstChild) area.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -773,6 +963,7 @@
       return;
     }
     state.busy = true;
+    state.openHistorySeq += 1;
     state.jobToken += 1;
     const token = state.jobToken;
     if (state.jobTimer) {
@@ -807,8 +998,9 @@
       clearJobWatchdog();
       state.busy = false;
       updateStartBtn();
-      renderJobError(err.message);
-      showToast(err.message, true);
+      const message = normalizeDiagnosticText(err && err.message) || "创建识别任务失败，请稍后重试。";
+      renderJobError(message);
+      showToast(message, true);
     }
   }
 
@@ -828,7 +1020,8 @@
       state.busy = false;
       state.jobId = null;
       updateStartBtn();
-      renderJobError("获取任务状态失败：" + err.message);
+      const reason = normalizeDiagnosticText(err && err.message) || "网络异常，请稍后重试";
+      renderJobError("获取任务状态失败：" + reason);
       return;
     }
     if (token !== state.jobToken) return;
@@ -844,11 +1037,16 @@
       updateStartBtn();
       renderResult();
       const saveableCount = state.songs.filter((song) => !!getChosenCandidate(song)).length;
-      showToast(!state.songs.length
-        ? "识别完成，但没有识别到歌曲"
-        : saveableCount < state.songs.length
-          ? `识别完成：识别到 ${state.songs.length} 首，其中 ${saveableCount} 首有候选可保存`
-          : `识别完成，共 ${state.songs.length} 首`);
+      const fallbackNote = autoAudioFallbackNote(job);
+      showToast(fallbackNote
+        ? (!state.songs.length
+          ? "已自动改用音频识别兜底，但没有识别到歌曲"
+          : `文字歌单未匹配到候选，已自动改用音频识别兜底：识别到 ${state.songs.length} 首，其中 ${saveableCount} 首有候选可保存`)
+        : (!state.songs.length
+          ? "识别完成，但没有识别到歌曲"
+          : saveableCount < state.songs.length
+            ? `识别完成：识别到 ${state.songs.length} 首，其中 ${saveableCount} 首有候选可保存`
+            : `识别完成，共 ${state.songs.length} 首`));
       setTimeout(() => {
         const area = $("resultArea");
         if (area && area.firstChild) area.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -861,7 +1059,12 @@
       state.jobId = null;
       state.jobTimer = null;
       updateStartBtn();
-      renderJobError("本次识别任务已取消，可以重新开始识别。");
+      renderJobError("本次识别任务已取消，可以重新开始识别。", {
+        title: "任务已取消",
+        tone: "cancelled",
+        canSwitch: false,
+        hint: "输入和设置已保留，点「重试」可重新开始识别；也可以点「调整输入和设置」更换识别方式或平台。",
+      });
       showToast("任务已取消");
       return;
     }
@@ -871,9 +1074,9 @@
       state.jobId = null;
       state.jobTimer = null;
       updateStartBtn();
-      const errorText = job.message || job.error || "识别失败";
-      renderJobError(errorText);
-      showToast("识别失败：" + trimText(String(errorText).replace(/^识别失败：/, ""), 48), true);
+      const errorInfo = extractJobError(job);
+      renderJobError(job);
+      showToast("识别失败：" + trimText(errorInfo.reason, 48), true);
       return;
     }
     renderJob(job);
@@ -906,14 +1109,26 @@
 
   async function cancelAnalyzeJob() {
     const jobId = state.jobId;
+    const token = state.jobToken;
     if (!jobId) {
       showToast("当前没有正在运行的识别任务", true);
       return;
     }
+    let job;
     try {
-      await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+      job = await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
     } catch (err) {
-      showToast("取消任务失败：" + err.message, true);
+      showToast("取消任务失败：" + (normalizeDiagnosticText(err && err.message) || "请稍后重试"), true);
+      return;
+    }
+    if (state.jobToken !== token || state.jobId !== jobId) return;
+    if (job && job.status && job.status !== "cancelled") {
+      if (state.jobTimer) {
+        clearTimeout(state.jobTimer);
+        state.jobTimer = null;
+      }
+      state.jobToken += 1;
+      pollJob(jobId, state.jobToken, 0);
       return;
     }
     state.jobToken += 1;
@@ -925,7 +1140,12 @@
     state.busy = false;
     state.jobId = null;
     updateStartBtn();
-    renderJobError("已取消本次识别任务。上次输入和设置已保留，点击“重新匹配”可调整后重新开始，或改用文字歌单。");
+    renderJobError("已取消本次识别任务。上次输入和设置已保留，可以重新开始识别，或调整输入和设置后再试。", {
+      title: "任务已取消",
+      tone: "cancelled",
+      canSwitch: false,
+      hint: "输入和设置已保留，点「重试」可重新开始识别；也可以点「调整输入和设置」更换识别方式或平台。",
+    });
     showToast("已取消识别任务");
   }
 
@@ -948,6 +1168,42 @@
     return html;
   }
 
+  function autoAudioFallbackNote(result) {
+    if (!result || result.manual || result.mode_used !== "audio") return "";
+    const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+    return warnings
+      .map((text) => String(text || ""))
+      .find((text) => /自动改用音频(?:识别)?兜底/.test(text)) || "";
+  }
+
+  function audioFallbackFailedText(result) {
+    if (!result || result.manual) return "";
+    const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+    return warnings
+      .map((text) => String(text || ""))
+      .find((text) => /音频兜底识别失败/.test(text)) || "";
+  }
+
+  function describeModeUsage(result) {
+    if (!result) return "";
+    if (result.manual) return "手动歌单";
+    if (result.mode_used === "audio") return autoAudioFallbackNote(result) ? "音频识别（自动兜底）" : "音频识别";
+    if (result.mode_used === "text") return audioFallbackFailedText(result) ? "文字歌单（音频兜底失败）" : "文字歌单";
+    return "";
+  }
+
+  function platformErrorReason(platform, item) {
+    const rawValue = item && item.error;
+    if (!rawValue) return "";
+    const raw = normalizeDiagnosticText(rawValue);
+    const info = platformInfo(platform);
+    const short = info.short || platform;
+    if (!raw) return `${short}：搜索受限（未返回具体原因）`;
+    const names = [info.name, info.short].filter(Boolean);
+    if (names.some((name) => raw.startsWith(name))) return raw;
+    return `${short}：搜索受限（${raw}）`;
+  }
+
   function videoCardHtml() {
     const source = state.source || {};
     const video = state.result && state.result.video ? state.result.video : source;
@@ -957,7 +1213,7 @@
       ? `<img src="/api/image?url=${encodeURIComponent(video.pic)}" alt="" onerror="this.remove()">`
       : "♪";
     const parseLabel = state.result && state.result.parse_info && state.result.parse_info.source_label;
-    const modeLabel = manual ? "手动歌单" : state.result.mode_used === "text" ? "文字歌单" : state.result.mode_used === "audio" ? "音频识别" : "";
+    const modeLabel = describeModeUsage(state.result);
     const elapsed = state.result.elapsed_seconds;
     const stats = [];
     const saveableCount = state.songs.filter((song) => !!getChosenCandidate(song)).length;
@@ -981,7 +1237,8 @@
     if (platformSummary.length) {
       const warnings = Object.keys(PLATFORMS)
         .filter((platform) => platformInfoMap[platform] && platformInfoMap[platform].error)
-        .map((platform) => `${PLATFORMS[platform].short}：${platformInfoMap[platform].error}`)
+        .map((platform) => platformErrorReason(platform, platformInfoMap[platform]))
+        .filter(Boolean)
         .join("\n");
       stats.push(`<span class="stat-chip" title="${esc(warnings)}">各平台版本 <b>${esc(platformSummary.join(" / "))}</b></span>`);
     }
@@ -1008,10 +1265,10 @@
       .map((platform) => {
         const item = info[platform] || {};
         const short = (PLATFORMS[platform] && PLATFORMS[platform].short) || platform;
-        if (item.error) return `${short}：搜索受限（${item.error}）`;
+        if (item.error) return platformErrorReason(platform, item);
         const raw = Number(item.raw_count) || 0;
         if (raw > 0) return `${short}：搜到 ${raw} 条，但歌名/歌手都对不上`;
-        if (item.attempted === false) return `${short}：本次未搜索`;
+        if (item.attempted === false) return `${short}：本次未搜索（可点「搜其他版本」重试）`;
         return `${short}：没有搜到结果`;
       })
       .join("；");
@@ -1072,7 +1329,11 @@
     const selectedCount = songs.filter((song) => song.selected && getChosenCandidate(song)).length;
     const selectable = songs.filter((song) => getChosenCandidate(song));
     const allSelected = selectable.length > 0 && selectable.every((song) => song.selected);
-    const warnings = state.result.warnings || [];
+    const warnings = (Array.isArray(state.result.warnings) ? state.result.warnings : [])
+      .map((text) => normalizeDiagnosticText(text))
+      .filter(Boolean);
+    const fallbackNote = autoAudioFallbackNote(state.result);
+    const fallbackFailed = audioFallbackFailedText(state.result);
     const platformInfoMap = state.result.platform_info && typeof state.result.platform_info === "object"
       ? state.result.platform_info
       : {};
@@ -1080,22 +1341,37 @@
       const item = platformInfoMap[platform];
       return item && (item.error || Number(item.count) === 0);
     });
+    const canQuickRetryAudio = state.mode !== "audio";
+    const retryHint = canQuickRetryAudio
+      ? "可以点「改用音频识别重试」，或点「调整设置」勾选更多匹配平台后重新匹配"
+      : "可以点「调整设置」勾选更多匹配平台或更换识别方式后再试";
     let rematchReason = "";
     if (!songs.length) {
-      rematchReason = "这次没有获得可用歌曲。输入和设置已保留，可以调整识别方式、平台或扫描强度后再试。";
+      rematchReason = canQuickRetryAudio
+        ? "这次没有获得可用歌曲。输入和设置已保留，可以点「改用音频识别重试」，或点「调整设置」更换识别方式、平台或扫描强度后再试。"
+        : "这次没有获得可用歌曲。输入和设置已保留，可以点「调整设置」更换识别方式、平台或扫描强度后再试。";
     } else if (!selectable.length) {
-      rematchReason = `已解析出 ${songs.length} 首歌名，但所选平台都没有匹配到可保存的候选。可以勾选更多匹配平台、改用「音频识别」并提高扫描强度后再试，或逐首点「搜其他版本」手动查找。`;
+      rematchReason = fallbackFailed
+        ? `已解析出 ${songs.length} 首歌名，但文字歌单没有匹配到候选，自动音频兜底也失败了（原因见上方提示）。${retryHint}，也可逐首点「搜其他版本」手动查找。`
+        : `已解析出 ${songs.length} 首歌名，但所选平台都没有匹配到可保存的候选。${retryHint}，也可逐首点「搜其他版本」手动查找。`;
+    } else if (fallbackNote) {
+      rematchReason = "文字歌单没有匹配到候选，本次已自动改用音频识别兜底，可能漏歌或识别到不同版本。可点「调整设置」改换识别方式或平台后重新匹配。";
     } else if (state.result.mode_used === "audio" && !state.result.manual) {
-      rematchReason = "本次使用了音频兜底，可能漏歌或识别到不同版本。需要时可按当前设置重新匹配。";
+      rematchReason = "本次使用了音频识别，可能漏歌或识别到不同版本。需要时可点「调整设置」后重新匹配。";
     } else if (platformUnavailable) {
-      rematchReason = "本次有平台搜索受限或没有返回候选，其他平台结果已保留。稍后可重新匹配获取更多版本。";
+      rematchReason = "本次有平台搜索受限或没有返回候选，其他平台结果已保留。可点「调整设置」改换匹配平台后重新匹配，获取更多版本。";
     } else if (warnings.length) {
-      rematchReason = "本次结果有提示需要核对，需要时可以调整设置后重新匹配。";
+      rematchReason = "本次结果有提示需要核对，可以点「调整设置」后重新匹配。";
+    }
+    const rematchButtons = [];
+    rematchButtons.push('<button class="btn subtle small" data-action="rematch-job">调整设置</button>');
+    if (!selectable.length && canQuickRetryAudio) {
+      rematchButtons.push('<button class="btn primary small" data-action="retry-audio">改用音频识别重试</button>');
     }
     const rematchHtml = rematchReason
       ? `<div class="rematch-prompt">
           <div class="rematch-copy"><b>需要重新匹配？</b><span>${esc(rematchReason)}</span></div>
-          <button class="btn subtle small" data-action="rematch-job">重新匹配</button>
+          <div class="rematch-actions">${rematchButtons.join("")}</div>
         </div>`
       : "";
     const warningHtml = warnings.length
@@ -1594,41 +1870,70 @@
   // -------------------------------------------------------------------------
   // 搜索其他版本
   // -------------------------------------------------------------------------
+  function updateSearchPlatformsHint(platforms) {
+    const hint = $("searchPlatformsHint");
+    if (!hint) return;
+    const list = Array.isArray(platforms) ? platforms : selectedPlatforms();
+    const names = list.map((platform) => platformInfo(platform).short).join("、");
+    hint.textContent = names
+      ? `本次只搜索：${names}。可在识歌页「匹配平台」调整后重开本窗口；每个结果都会标明所属平台。`
+      : "当前没有勾选匹配平台。请先关闭这个窗口，在识歌页「匹配平台」中至少勾选一个平台，再点「搜其他版本」。";
+  }
+
   function openSearchModal(index) {
     const song = state.songs[index];
     if (!song) return;
+    state.searchSeq += 1;
     state.searchIndex = index;
     state.searchResults = [];
     $("searchInput").value = `${song.query_title || ""} ${song.query_artist || ""}`.trim();
-    $("searchResults").innerHTML = `<div class="search-loading">正在搜索${selectedPlatforms().map((platform) => platformInfo(platform).short).join("、") || "所选平台"}…</div>`;
+    const platforms = selectedPlatforms();
+    updateSearchPlatformsHint(platforms);
+    $("searchResults").innerHTML = `<div class="search-loading">正在搜索${platforms.map((platform) => platformInfo(platform).short).join("、") || "所选平台"}…</div>`;
     openModal("searchModal");
     doSearch();
   }
 
   async function doSearch() {
+    const songIndex = state.searchIndex;
+    const seq = ++state.searchSeq;
+    const button = $("searchGoBtn");
     const query = $("searchInput").value.trim();
     if (!query) {
+      state.searchResults = [];
+      button.disabled = false;
       $("searchResults").innerHTML = '<div class="search-empty">请输入歌名或歌手</div>';
       return;
     }
     const platforms = selectedPlatforms();
     if (!platforms.length) {
-      $("searchResults").innerHTML = '<div class="search-empty">请先在识歌页勾选至少一个匹配平台</div>';
+      state.searchResults = [];
+      button.disabled = false;
+      updateSearchPlatformsHint([]);
+      $("searchResults").innerHTML = '<div class="search-empty">当前没有勾选匹配平台。请先关闭这个窗口，在识歌页「匹配平台」中至少勾选一个平台，再点「搜其他版本」。</div>';
       return;
     }
     const platformNames = platforms.map((platform) => platformInfo(platform).short).join("、");
-    const button = $("searchGoBtn");
     button.disabled = true;
+    state.searchResults = [];
     $("searchResults").innerHTML = `<div class="search-loading">正在搜索${platformNames}…</div>`;
     try {
       const data = await api("/api/search?q=" + encodeURIComponent(query) + "&limit=8&platforms=" +
         encodeURIComponent(platforms.join(",")));
+      if (seq !== state.searchSeq || songIndex !== state.searchIndex || !$("searchModal").classList.contains("open")) return;
       state.searchResults = data.results || [];
+      const warnings = (Array.isArray(data.warnings) ? data.warnings : [])
+        .map((text) => normalizeDiagnosticText(text))
+        .filter(Boolean);
+      const warningHtml = warnings.length
+        ? `<div class="warnings search-warnings">${warnings.map((text) => `<div class="warning-line">${esc(text)}</div>`).join("")}</div>`
+        : "";
       if (!state.searchResults.length) {
-        $("searchResults").innerHTML = '<div class="search-empty">没有搜到结果，换个关键词试试（例如只保留歌名）。</div>';
+        $("searchResults").innerHTML = warningHtml +
+          `<div class="search-empty">${esc(platformNames)} 都没有搜到结果。可以换个关键词（例如只保留歌名），或在识歌页勾选更多匹配平台后重试。</div>`;
         return;
       }
-      $("searchResults").innerHTML = state.searchResults.map((candidate, index) => {
+      $("searchResults").innerHTML = warningHtml + state.searchResults.map((candidate, index) => {
         const platformName = platformInfo(candidate.platform || "netease").name;
         const extra = [platformName, candidate.artists, candidate.album].filter(Boolean).join(" · ");
         return `<button class="search-item" data-action="pick-search" data-index="${index}">
@@ -1638,9 +1943,11 @@
         </button>`;
       }).join("");
     } catch (err) {
-      $("searchResults").innerHTML = `<div class="search-empty">${esc(err.message)}</div>`;
+      if (seq !== state.searchSeq || songIndex !== state.searchIndex || !$("searchModal").classList.contains("open")) return;
+      const message = normalizeDiagnosticText(err && err.message) || "搜索失败，请稍后重试";
+      $("searchResults").innerHTML = `<div class="search-empty">${esc(message)}</div>`;
     } finally {
-      button.disabled = false;
+      if (seq === state.searchSeq) button.disabled = false;
     }
   }
 
@@ -1666,6 +1973,12 @@
       showToast("当前有识别任务正在进行，请等它完成后再解析文字歌单", true);
       return;
     }
+    state.parseSeq += 1;
+    const parseBtn = $("parseTextBtn");
+    if (parseBtn) {
+      parseBtn.disabled = false;
+      parseBtn.textContent = "解析并匹配";
+    }
     $("textError").textContent = "";
     openModal("textModal");
     setTimeout(() => $("manualText").focus(), 60);
@@ -1681,6 +1994,8 @@
       $("textError").textContent = "请先粘贴歌单文字（每行一首，可带时间戳）";
       return;
     }
+    const seq = ++state.parseSeq;
+    const token = state.jobToken;
     const button = $("parseTextBtn");
     button.disabled = true;
     button.textContent = "解析中…";
@@ -1692,6 +2007,7 @@
         return;
       }
       const data = await api("/api/parse-text", { method: "POST", body: { text, platforms } });
+      if (seq !== state.parseSeq || !$("textModal").classList.contains("open") || state.busy || token !== state.jobToken) return;
       if (!data.songs || !data.songs.length) {
         $("textError").textContent = data.warnings && data.warnings.length
           ? "歌曲解析成功，但所选平台搜索暂时受限：" + data.warnings.join("；")
@@ -1699,7 +2015,6 @@
         return;
       }
       closeModal("textModal");
-      state.jobToken += 1;
       clearJobWatchdog();
       if (state.jobTimer) {
         clearTimeout(state.jobTimer);
@@ -1728,10 +2043,14 @@
         if (area && area.firstChild) area.scrollIntoView({ behavior: "smooth", block: "start" });
       }, 60);
     } catch (err) {
-      $("textError").textContent = err.message;
+      if (seq === state.parseSeq && $("textModal").classList.contains("open") && !state.busy && token === state.jobToken) {
+        $("textError").textContent = err.message;
+      }
     } finally {
-      button.disabled = false;
-      button.textContent = "解析并匹配";
+      if (seq === state.parseSeq || !$("textModal").classList.contains("open")) {
+        button.disabled = false;
+        button.textContent = "解析并匹配";
+      }
     }
   }
 
@@ -1905,12 +2224,37 @@
     }
   }
 
+  function applyMode(mode) {
+    if (!MODE_HINTS[mode]) return;
+    state.mode = mode;
+    document.querySelectorAll("#modeSeg button").forEach((item) => {
+      item.classList.toggle("active", item.dataset.mode === mode);
+    });
+    const hint = $("modeHint");
+    if (hint) hint.textContent = MODE_HINTS[mode] || "";
+    if (mode === "audio") {
+      const advanced = $("advancedBox");
+      if (advanced) advanced.open = true;
+    }
+  }
+
   function handleDelegatedClick(event) {
     const el = event.target.closest("[data-action]");
     if (!el) return;
     const action = el.dataset.action;
     if (action === "rematch-job" || action === "retry-job") {
       prepareRematch();
+    } else if (action === "retry-analyze") {
+      startAnalyze();
+    } else if (action === "retry-audio") {
+      applyMode("audio");
+      startAnalyze();
+    } else if (action === "retry-text") {
+      applyMode("text");
+      startAnalyze();
+    } else if (action === "open-login") {
+      const platform = el.dataset.platform;
+      openLoginModal(PLATFORMS[platform] ? platform : null);
     } else if (action === "cancel-job") {
       cancelAnalyzeJob();
     } else if (action === "history-filter") {
@@ -1968,12 +2312,7 @@
     $("modeSeg").addEventListener("click", (event) => {
       const btn = event.target.closest("button[data-mode]");
       if (!btn) return;
-      state.mode = btn.dataset.mode;
-      document.querySelectorAll("#modeSeg button").forEach((item) => {
-        item.classList.toggle("active", item.dataset.mode === state.mode);
-      });
-      $("modeHint").textContent = MODE_HINTS[state.mode] || "";
-      if (state.mode === "audio") $("advancedBox").open = true;
+      applyMode(btn.dataset.mode);
     });
     $("bvInput").addEventListener("input", updateStartBtn);
     $("bvInput").addEventListener("keydown", (event) => {
@@ -2032,8 +2371,30 @@
       });
     });
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
       const opened = Array.from(document.querySelectorAll(".modal-backdrop.open"));
+      if (event.key === "Tab" && opened.length) {
+        const top = opened[opened.length - 1];
+        const focusables = Array.from(top.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+        )).filter((el) => !el.closest("[hidden]") && (!el.getClientRects || el.getClientRects().length > 0));
+        if (!focusables.length) {
+          event.preventDefault();
+          if (typeof top.focus === "function") top.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey && (active === first || !top.contains(active) || active === top)) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (active === last || !top.contains(active) || active === top)) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (event.key !== "Escape") return;
       if (opened.length) closeModal(opened[opened.length - 1].id);
     });
 
