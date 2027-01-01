@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import random
 import re
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from backend.matching import normalize_search_text
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("BILISONG_DATA") or (ROOT / "data"))
@@ -47,8 +50,18 @@ SEARCH_SUGGEST_URL = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg"
 # 短时缓存完整搜索结果：连续重复搜索同一首歌（或同一页面重试）时不再请求 QQ，
 # 也避免匿名 IP 配额被重复测试迅速耗尽。仅缓存含相关命中的结果，不缓存拼音噪声兜底。
 SEARCH_CACHE_TTL = 120.0
-_SEARCH_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+_SEARCH_CACHE: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
 _SEARCH_CACHE_MAX = 128
+
+# 一次搜索的总预算与桌面完整曲库搜索的分页参数。QQ 桌面搜索单页可以接受
+# num_per_page=50（实测 50 条），旧代码硬编码 20 会把 21~50 条候选直接丢掉。
+SEARCH_BUDGET_SECONDS = 7.5
+SMARTBOX_TIMEOUT_SECONDS = 2.5
+SMARTBOX_HIT_DESKTOP_GRACE_SECONDS = 2.5
+DESKTOP_PAGE_SIZE = 50
+DESKTOP_MAX_RESULTS = 100
+DESKTOP_MAX_PAGES = 4
+SEARCH_RATE_LIMIT_RETRY_SECONDS = 0.6
 
 _QQ_STATUS_RE = re.compile(r"ptuiCB\((.*?)\)")
 _QQ_ARGS_RE = re.compile(r"'((?:\\.|[^'])*)'")
@@ -89,22 +102,80 @@ def _hash33(text: str, seed: int = 0) -> int:
 
 
 def _norm(name: str) -> str:
-    return "".join(ch for ch in (name or "").lower() if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    return "".join(
+        ch for ch in normalize_search_text(name)
+        if ch.isalnum() or "\u4e00" <= ch <= "\u9fff"
+    )
+
+
+def _search_terms(text: str) -> list[str]:
+    """把搜索词拆成用于覆盖判断的词元。
+
+    歌名/歌手之间的空格、斜杠、连字符、顿号等都是分隔符，不能像旧实现那样先
+    按空白切一次，再把 "韩红/薛之谦" 合成 "韩红薛之谦" 去整串匹配——候选的
+    artists 字段是 "韩红 / 薛之谦"，这样会把本来正确的命中判成不相关。
+    """
+    normalized = normalize_search_text(text)
+    # 拉丁字母/数字成段，其余文字（中文、日文、带音标字符等）按连续段保留。
+    return re.findall(r"[a-z0-9]+|[^\W_]+", normalized)
+
+
+def _query_key(text: str) -> str:
+    return re.sub(
+        r"\s+",
+        " ",
+        unicodedata.normalize("NFKC", str(text or "")).strip().casefold(),
+    )
+
+
+def _search_title_query(keyword: str) -> str:
+    """从 "歌名 - 歌手/歌手" 这类写法里保守提取纯歌名查询。"""
+    text = str(keyword or "").strip()
+    match = re.match(r"^(.*?)\s+[-–—|｜]\s+(.+)$", text)
+    if not match:
+        return ""
+    candidate = match.group(1).strip()
+    if not candidate or _query_key(candidate) == _query_key(text):
+        return ""
+    return candidate
+
+
+def _title_query_from_items(keyword: str, items: list[dict[str, Any]]) -> str:
+    """用 smartbox 返回的歌曲名作为纯歌名补搜词（前提是它确实来自原查询）。"""
+    key = _query_key(keyword)
+    compact_keyword = _norm(keyword)
+    for item in items:
+        if not _search_hit_matches(keyword, item):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name or _query_key(name) == key:
+            continue
+        compact_name = _norm(name)
+        if compact_name and compact_name in compact_keyword:
+            return name
+    return ""
+
+
+def _dedupe_song_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[Any] = set()
+    merged: list[dict[str, Any]] = []
+    for item in items:
+        song_id = item.get("id")
+        if song_id in seen:
+            continue
+        seen.add(song_id)
+        merged.append(item)
+    return merged
 
 
 def _search_hit_matches(keyword: str, item: dict[str, Any]) -> bool:
     """候选的歌名/歌手是否覆盖查询词的全部词元，用于识别搜索接口跑偏（如 "AI" 被当拼音）。"""
-    needle = unicodedata.normalize("NFKC", str(keyword or "")).lower()
-    tokens = []
-    for raw in needle.split():
-        token = "".join(ch for ch in raw if ch.isalnum())
-        if token:
-            tokens.append(token)
+    tokens = _search_terms(keyword)
     if not tokens:
         return False
-    haystack = unicodedata.normalize(
-        "NFKC", f"{item.get('name') or ''} {item.get('artists') or ''}"
-    ).lower()
+    haystack = normalize_search_text(
+        f"{item.get('name') or ''} {item.get('artists') or ''}"
+    )
     for token in tokens:
         if token.isascii():
             # 短拉丁词按词边界匹配，避免 "AI" 误命中 "Rain"/"Aimer" 这类歌名/歌手。
@@ -121,6 +192,52 @@ def _prefer_search_suffix(keyword: str) -> bool:
     if not text or not text.isascii() or not text.isalpha():
         return False
     return len(text) <= 2
+
+
+def _positive_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _credential_expires_at(credential: dict[str, Any] | None) -> float | None:
+    """按本地扫码凭据的创建时间 + 有效期估算过期时间戳（秒）。
+
+    QQ 不同登录链路返回的 musickeyCreateTime/keyExpiresIn 可能是秒或毫秒。
+    创建时间大于 1e12 时按毫秒处理且有效期同单位换算；创建时间为秒时，
+    有效期大于 1e8 也按毫秒兼容（秒级有效期通常不会长达三年，而毫秒级的
+    三天有效期是 2.592e8）。字段缺失或非法时返回 None，保留旧凭据可用的
+    兼容行为。
+    """
+    if not isinstance(credential, dict):
+        return None
+    created = _positive_number(credential.get("musickeyCreateTime"))
+    lifetime = _positive_number(credential.get("keyExpiresIn"))
+    if created is None or lifetime is None:
+        return None
+    created_is_ms = created >= 1_000_000_000_000
+    if created_is_ms:
+        created /= 1000.0
+        lifetime /= 1000.0
+    elif lifetime >= 100_000_000:
+        lifetime /= 1000.0
+    return created + lifetime
+
+
+def _credential_expired(
+    credential: dict[str, Any] | None, now: float | None = None
+) -> bool:
+    """本地凭据是否已到期；恰好到达过期时刻也视为过期。"""
+    expires_at = _credential_expires_at(credential)
+    if expires_at is None:
+        return False
+    return (time.time() if now is None else now) >= expires_at
 
 
 def _write_type(song_type: int) -> int:
@@ -183,6 +300,8 @@ def _login_type_of(credential: dict[str, Any]) -> int:
 
 class QQMusicClient:
     def __init__(self) -> None:
+        self._session_expired = False
+        self.last_search_diagnostics: dict[str, Any] = {}
         self._credential: dict[str, Any] | None = self._load_credential()
         self._pending: dict[str, dict[str, Any]] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
@@ -194,6 +313,16 @@ class QQMusicClient:
         try:
             raw = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and raw.get("musicid") and raw.get("musickey"):
+                if _credential_expired(raw):
+                    # 过期凭据不能继续作为登录态使用，也不能继续留在磁盘上让后续
+                    # 进程误判已登录；refresh_token 等字段同样不再可信。
+                    self._session_expired = True
+                    try:
+                        COOKIE_FILE.unlink()
+                    except OSError:
+                        pass
+                    return None
+                self._session_expired = False
                 return raw
         except Exception:
             pass
@@ -205,6 +334,7 @@ class QQMusicClient:
         tmp.write_text(json.dumps(credential, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(COOKIE_FILE)
         self._credential = credential
+        self._session_expired = False
 
     def _clear_credential(self) -> None:
         self._credential = None
@@ -212,6 +342,15 @@ class QQMusicClient:
             COOKIE_FILE.unlink()
         except FileNotFoundError:
             pass
+
+    def _active_credential(self) -> dict[str, Any] | None:
+        """返回仍在有效期内的登录凭据；发现过期时立即清理并返回 None。"""
+        credential = self._credential
+        if credential is not None and _credential_expired(credential):
+            self._session_expired = True
+            self._clear_credential()
+            return None
+        return credential
 
     @staticmethod
     def _uid_of(credential: dict[str, Any] | None) -> str:
@@ -221,17 +360,26 @@ class QQMusicClient:
 
     def get_login_status(self) -> dict[str, Any]:
         credential = self._credential
+        if credential is not None and _credential_expired(credential):
+            self._session_expired = True
+            self._clear_credential()
+            credential = None
         logged = bool(credential and self._uid_of(credential) not in ("", "0") and credential.get("musickey"))
         uid = self._uid_of(credential) if logged and credential else None
         nickname = None
         if logged and credential:
             nickname = str(credential.get("nick") or credential.get("nickname") or f"QQ 音乐用户 {uid}")
+        expires_at = _credential_expires_at(credential) if credential else None
+        needs_relogin = bool(self._session_expired and not logged)
         return {
             "logged_in": logged,
             "platform": "qq",
             "user_id": uid,
             "nickname": nickname,
             "avatar": str((credential or {}).get("headurl") or (credential or {}).get("avatar") or ""),
+            "expired": needs_relogin,
+            "needs_relogin": needs_relogin,
+            "expires_at": expires_at,
         }
 
     async def refresh_profile(self) -> dict[str, Any]:
@@ -266,14 +414,17 @@ class QQMusicClient:
 
     def logout(self) -> None:
         self._clear_credential()
+        self._session_expired = False
         for task in self._tasks.values():
             task.cancel()
         self._tasks.clear()
         self._pending.clear()
 
     def _require_login(self) -> dict[str, Any]:
-        credential = self._credential
+        credential = self._active_credential()
         if not credential or self._uid_of(credential) in ("", "0") or not credential.get("musickey"):
+            if self._session_expired:
+                raise QQMusicError("QQ 音乐登录已过期，请重新登录")
             raise QQMusicError("请先登录 QQ 音乐")
         return credential
 
@@ -624,15 +775,23 @@ class QQMusicClient:
                 artists = " / ".join(str(item.get("name") or "") for item in singers if isinstance(item, dict) and item.get("name"))
             else:
                 artists = str(singers or "").replace("/", " / ")
-            results.append({
+            item: dict[str, Any] = {
                 "id": song_id,
                 "mid": str(song.get("mid") or ""),
                 "type": 0,
                 "name": str(song.get("name") or song.get("title") or ""),
                 "artists": artists,
-                "album": str(song.get("album") or ""),
-                "duration_ms": int(song.get("interval") or 0) * 1000,
-            })
+            }
+            album = song.get("album")
+            if isinstance(album, dict):
+                album = album.get("name") or album.get("title") or ""
+            album_text = str(album or "").strip()
+            if album_text:
+                item["album"] = album_text
+            interval = _positive_number(song.get("interval"))
+            if interval is not None:
+                item["duration_ms"] = int(round(interval * 1000))
+            results.append(item)
             if len(results) >= limit:
                 break
         return results
@@ -647,14 +806,19 @@ class QQMusicClient:
         anonymous: bool | None = None,
         deadline: float | None = None,
     ) -> list[dict[str, Any]]:
-        """musicu 完整曲库搜索（最多 20 条）。
+        """musicu 完整曲库搜索（按页取回，单页最多 50 条、总计最多 100 条）。
 
         登录态使用桌面 comm（ct=24，带 uin/g_tk）；匿名时改用旧客户端 comm
         （ct=19 / cv=1859 / uin=0），该组合匿名可返回完整曲库结果。匿名 comm
         对多余字段敏感（会返回空），因此必须用 comm_extra 去掉其余键。
+
+        不能继续硬截 20 条：实测 num_per_page=50 会稳定返回 50 条，page_num=2
+        也有下一批结果。调用方（search_song 的 pool）要多少就尽量分页取多少。
         未显式指定 anonymous 时：没有凭据即匿名搜索。
         """
-        num = max(1, min(int(limit), 20))
+        target = max(1, min(int(limit), DESKTOP_MAX_RESULTS))
+        page_size = min(target, DESKTOP_PAGE_SIZE)
+        max_pages = max(1, min(DESKTOP_MAX_PAGES, (target + page_size - 1) // page_size))
         if anonymous is None:
             anonymous = not credential
         comm_extra: dict[str, Any] | None = None
@@ -675,216 +839,464 @@ class QQMusicClient:
                 "need_new_code": None,
             }
         hosts = SEARCH_MUSICU_URLS if anonymous else (MUSICU_URL,)
-        data: dict[str, Any] | None = None
+        results: list[dict[str, Any]] = []
         last_error: QQMusicError | None = None
+        answered = False
         for host in hosts:
-            attempt_timeout: float | None = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.25:
+            host_results: list[dict[str, Any]] = []
+            host_answered = False
+            page = 1
+            while page <= max_pages and len(host_results) < target:
+                attempt_timeout: float | None = None
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.25:
+                        last_error = QQMusicError("QQ 音乐搜索失败：请求超时")
+                        break
+                    attempt_timeout = min(remaining, 4.0)
+                try:
+                    coro = self._cgi(
+                        http,
+                        "music.search.SearchCgiService",
+                        "DoSearchForQQMusicDesktop",
+                        {
+                            "grp": 1,
+                            "num_per_page": page_size,
+                            "page_num": page,
+                            "query": keyword,
+                            "search_type": 0,
+                        },
+                        credential=credential,
+                        comm_extra=comm_extra,
+                        raise_error=True,
+                        url=host,
+                    )
+                    if attempt_timeout is not None:
+                        _, data, _ = await asyncio.wait_for(coro, timeout=attempt_timeout)
+                    else:
+                        _, data, _ = await coro
+                except QQMusicError as exc:
+                    last_error = QQMusicError(f"QQ 音乐搜索失败：{exc}")
+                    break
+                except (asyncio.TimeoutError, TimeoutError):
                     last_error = QQMusicError("QQ 音乐搜索失败：请求超时")
                     break
-                attempt_timeout = min(remaining, 4.0)
-            try:
-                coro = self._cgi(
-                    http,
-                    "music.search.SearchCgiService",
-                    "DoSearchForQQMusicDesktop",
-                    {"grp": 1, "num_per_page": num, "page_num": 1, "query": keyword, "search_type": 0},
-                    credential=credential,
-                    comm_extra=comm_extra,
-                    raise_error=True,
-                    url=host,
-                )
-                if attempt_timeout is not None:
-                    _, data, _ = await asyncio.wait_for(coro, timeout=attempt_timeout)
-                else:
-                    _, data, _ = await coro
-                last_error = None
+                except Exception as exc:
+                    last_error = QQMusicError(f"QQ 音乐搜索失败：{exc}")
+                    break
+                host_answered = True
+                body = data.get("body") if isinstance(data.get("body"), dict) else {}
+                songs = ((body.get("song") or {}).get("list") or []) if isinstance(body.get("song"), dict) else []
+                if not songs:
+                    break
+                parsed: list[dict[str, Any]] = []
+                for song in songs:
+                    if not isinstance(song, dict):
+                        continue
+                    song_id = song.get("id") or song.get("songid") or 0
+                    try:
+                        song_id = int(song_id)
+                    except (TypeError, ValueError):
+                        continue
+                    if song_id <= 0:
+                        continue
+                    singers = song.get("singer") or []
+                    if isinstance(singers, list):
+                        artists = " / ".join(
+                            str(item.get("name") or "")
+                            for item in singers
+                            if isinstance(item, dict) and item.get("name")
+                        )
+                    else:
+                        artists = str(singers or "")
+                    album = song.get("album") if isinstance(song.get("album"), dict) else {}
+                    parsed.append({
+                        "id": song_id,
+                        "mid": str(song.get("mid") or song.get("songmid") or ""),
+                        "type": int(song.get("type") or 0),
+                        "name": str(song.get("title") or song.get("name") or song.get("songname") or ""),
+                        "artists": artists,
+                        "album": str(album.get("name") or album.get("title") or song.get("albumname") or ""),
+                        "duration_ms": int(song.get("interval") or 0) * 1000,
+                    })
+                if not parsed:
+                    break
+                host_results.extend(parsed)
+                # 返回不足一页说明已到最后一页；否则继续取下一页。
+                if len(songs) < page_size:
+                    break
+                page += 1
+            if host_results:
+                results = host_results[:target]
                 break
-            except QQMusicError as exc:
-                last_error = QQMusicError(f"QQ 音乐搜索失败：{exc}")
-                if not anonymous:
-                    break
-            except (asyncio.TimeoutError, TimeoutError):
-                last_error = QQMusicError("QQ 音乐搜索失败：请求超时")
-                if not anonymous:
-                    break
-            except Exception as exc:
-                last_error = QQMusicError(f"QQ 音乐搜索失败：{exc}")
-                if not anonymous:
-                    break
-        if data is None:
-            raise last_error or QQMusicError("QQ 音乐搜索失败：请求超时")
-        body = data.get("body") if isinstance(data.get("body"), dict) else {}
-        songs = ((body.get("song") or {}).get("list") or []) if isinstance(body.get("song"), dict) else []
-        results: list[dict[str, Any]] = []
-        for song in songs:
-            if not isinstance(song, dict):
-                continue
-            song_id = song.get("id") or song.get("songid") or 0
-            try:
-                song_id = int(song_id)
-            except (TypeError, ValueError):
-                continue
-            if song_id <= 0:
-                continue
-            singers = song.get("singer") or []
-            if isinstance(singers, list):
-                artists = " / ".join(str(item.get("name") or "") for item in singers if isinstance(item, dict) and item.get("name"))
-            else:
-                artists = str(singers or "")
-            album = song.get("album") if isinstance(song.get("album"), dict) else {}
-            results.append({
-                "id": song_id,
-                "mid": str(song.get("mid") or song.get("songmid") or ""),
-                "type": int(song.get("type") or 0),
-                "name": str(song.get("title") or song.get("name") or song.get("songname") or ""),
-                "artists": artists,
-                "album": str(album.get("name") or album.get("title") or song.get("albumname") or ""),
-                "duration_ms": int(song.get("interval") or 0) * 1000,
-            })
-            if len(results) >= limit:
+            if host_answered:
+                answered = True
                 break
-        return results
+            if not anonymous:
+                break
+        if not results and last_error is not None and not answered:
+            raise last_error
+        return results[:target]
 
     async def search_song(self, keyword: str, limit: int = 5) -> list[dict[str, Any]]:
         """搜索歌曲。
 
-        - smartbox 建议接口匿名可用、通常 0.2~0.4 秒返回，但每个关键词最多只返回 4 条；
-          手机网络下 musicu 匿名搜索可能整轮超时，所以先等 smartbox：一旦有相关命中就走快路径
-          直接返回（桌面搜索最多再等 1.5 秒宽限用于补全候选，超时立即取消）。
-        - smartbox 无相关命中时再走 musicu 桌面搜索：登录时用桌面 comm，匿名时用旧客户端 comm
-          （ct=19），最多 20 条；匿名桌面搜索对 "AI" 这类短拉丁词会退化成热榜/拼音联想，
-          此时自动用 "关键词 歌曲" 再搜一次，并与 smartbox 结果按 id 合并去重。
-        - 整个搜索共享 7.5 秒预算，避免多次请求叠加后超过调用方的 15 秒超时。
+        召回顺序：
+        - smartbox 建议接口匿名可用、通常 0.2~0.4 秒返回。“歌名 歌手”通常只给 1 条，
+          纯歌名能给 4 条；因此先用原查询命中，再从命中的歌名补查一次纯歌名，保留原查询
+          的精确结果在前、纯歌名扩展候选在后。
+        - 桌面完整曲库搜索始终保留：匿名旧 comm（ct=19）实测可用，登录桌面 comm（ct=24）
+          当前返回 0 条，所以固定匿名优先，仅在匿名为空/报错时才用登录态兜底。
+        - smartbox 有命中时最多再等桌面 2.5 秒补候选；桌面无命中时用完整预算继续尝试
+          纯歌名查询和后缀查询。桌面按页取回（单页 50，总上限 100），不再硬截 20 条。
+        - 整个搜索共享 7.5 秒预算；只有桌面搜索确实返回了相关候选才写缓存，避免把
+          smartbox 的 1~4 条不完整结果缓存 120 秒，导致后面的请求再也拿不到桌面候选。
         """
         keyword = str(keyword or "").strip()
-        pool = max(int(limit), 20)
-        credential = self._credential
+        requested_limit = max(1, int(limit))
+        pool = max(requested_limit, 20)
+        self.last_search_diagnostics = {
+            "platform": "qq",
+            "query": keyword,
+            "source": "none",
+            "cached": False,
+            "smartbox_hit": False,
+            "smartbox_count": 0,
+            "desktop_count": 0,
+            "desktop_relevant": False,
+            "anonymous_rate_limited": False,
+            "login_fallback_attempted": False,
+            "login_empty": False,
+            "login_used": False,
+            "credential_expired": False,
+            "degraded": [],
+            "error": None,
+        }
+        diag = self.last_search_diagnostics
+        credential = self._active_credential()
+        if self._session_expired and credential is None:
+            diag["credential_expired"] = True
+            diag["degraded"].append("credential_expired")
         logged_in = bool(
             credential
             and self._uid_of(credential) not in ("", "0")
             and credential.get("musickey")
         )
-        cache_key = (keyword, str(self._uid_of(credential) or "") if logged_in else "anon")
+        identity = str(self._uid_of(credential) or "") if logged_in else "anon"
+        cache_key = (keyword, identity, pool)
         cached = _SEARCH_CACHE.get(cache_key)
         now = time.monotonic()
         if cached is not None:
             if now - cached[0] <= SEARCH_CACHE_TTL:
-                return [dict(item) for item in cached[1][: max(1, int(limit))]]
+                diag["cached"] = True
+                diag["source"] = "cache"
+                return [dict(item) for item in cached[1][:requested_limit]]
             _SEARCH_CACHE.pop(cache_key, None)
+        if not keyword:
+            return []
         async with httpx.AsyncClient(timeout=8, headers=HEADERS, trust_env=False) as http:
-            deadline = time.monotonic() + 7.5
+            deadline = time.monotonic() + SEARCH_BUDGET_SECONDS
             last_error: QQMusicError | None = None
             desktop_ok = False
+            desktop_relevant = False
+            title_query = ""
+
+            def degrade(code: str) -> None:
+                if code not in diag["degraded"]:
+                    diag["degraded"].append(code)
 
             async def desktop(
                 query: str,
                 *,
-                credential: dict[str, Any] | None,
-                retry_on_limit: bool = False,
+                credential: dict[str, Any] | None = None,
+                retry_on_limit: bool = True,
             ) -> list[dict[str, Any]]:
                 nonlocal last_error, desktop_ok
-                for attempt in range(2 if retry_on_limit else 1):
+                attempts = 2 if retry_on_limit else 1
+                for attempt in range(attempts):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.2:
+                        if last_error is None:
+                            last_error = QQMusicError("QQ 音乐搜索失败：请求超时")
                         return []
                     try:
                         results = await asyncio.wait_for(
-                            self._search_desktop(http, query, pool, credential=credential, deadline=deadline),
+                            self._search_desktop(
+                                http, query, pool, credential=credential, deadline=deadline
+                            ),
                             timeout=remaining,
                         )
-                        desktop_ok = True
-                        last_error = None
-                        return results
                     except QQMusicError as exc:
                         last_error = exc
+                        if credential is None and "（2001）" in str(exc):
+                            diag["anonymous_rate_limited"] = True
+                            degrade("anonymous_rate_limited")
                         if (
-                            attempt == 0
-                            and retry_on_limit
+                            attempt + 1 < attempts
                             and "（2001）" in str(exc)
                             and deadline - time.monotonic() > 1.2
                         ):
-                            await asyncio.sleep(0.6)
+                            await asyncio.sleep(SEARCH_RATE_LIMIT_RETRY_SECONDS)
                             continue
                         return []
                     except (asyncio.TimeoutError, TimeoutError):
                         last_error = QQMusicError("QQ 音乐搜索失败：请求超时")
                         return []
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        last_error = QQMusicError(f"QQ 音乐搜索失败：{exc}")
+                        return []
+                    desktop_ok = True
+                    if results:
+                        last_error = None
+                        if credential is not None:
+                            diag["login_used"] = True
+                    elif credential is not None:
+                        diag["login_empty"] = True
+                        degrade("login_empty")
+                    return results
                 return []
 
-            def has_hit(items: list[dict[str, Any]]) -> bool:
-                return any(_search_hit_matches(keyword, item) for item in items)
+            def has_hit(items: list[dict[str, Any]], query: str = keyword) -> bool:
+                return any(_search_hit_matches(query, item) for item in items)
+
+            def has_title_hit(items: list[dict[str, Any]]) -> bool:
+                return bool(title_query) and any(
+                    _search_hit_matches(title_query, item) for item in items
+                )
+
+            def rate_limited() -> bool:
+                # 匿名接口的 2001 是 IP 级短时限流，所有兜底域名会同时失败；
+                # 继续换关键词连发只会延长限流，所以本次搜索直接收手保留已有候选。
+                return last_error is not None and "（2001）" in str(last_error)
+
+            def desktop_query(query: str) -> str:
+                text = str(query or "").strip()
+                if not text:
+                    return ""
+                if _prefer_search_suffix(text) and not text.lower().endswith("歌曲"):
+                    return f"{text} 歌曲"
+                return text
+
+            async def try_query(
+                query: str, *, retry_on_limit: bool = True
+            ) -> list[dict[str, Any]]:
+                text = desktop_query(query)
+                if not text:
+                    return []
+                # 登录态桌面搜索实测恒为空；匿名优先能省 0.1~0.7 秒，也避免登录态非空
+                # 的旧结果挡住匿名完整曲库。仅当匿名失败或为空时才回退登录态。
+                anonymous_results = await desktop(
+                    text, credential=None, retry_on_limit=retry_on_limit
+                )
+                if anonymous_results:
+                    return anonymous_results
+                if logged_in:
+                    diag["login_fallback_attempted"] = True
+                    login_results = await desktop(
+                        text, credential=credential, retry_on_limit=False
+                    )
+                    if login_results:
+                        return login_results
+                return []
 
             def finalize(
                 desktop_results: list[dict[str, Any]],
-                smartbox_results: list[dict[str, Any]],
+                smartbox_exact: list[dict[str, Any]],
+                smartbox_extra: list[dict[str, Any]],
                 error: QQMusicError | None,
+                *,
+                cache_allowed: bool,
             ) -> list[dict[str, Any]]:
-                results = desktop_results + smartbox_results
-                seen: set[int] = set()
-                merged: list[dict[str, Any]] = []
-                for item in results:
-                    song_id = item.get("id")
-                    if song_id in seen:
-                        continue
-                    seen.add(song_id)
-                    merged.append(item)
+                # 原查询的精确 smartbox 命中排最前，随后是桌面候选，最后才是纯歌名扩展。
+                # smartbox 响应通常没有专辑/时长；同 id 的桌面候选有完整字段时回填，
+                # 不把缺失值伪装成 0 秒或空专辑覆盖掉完整记录。
+                desktop_meta = {
+                    item.get("id"): item
+                    for item in desktop_results
+                    if item.get("id") is not None
+                }
+
+                def with_desktop_meta(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    enriched_items: list[dict[str, Any]] = []
+                    for item in items:
+                        extra = desktop_meta.get(item.get("id"))
+                        if extra:
+                            enriched = dict(item)
+                            if not enriched.get("album") and extra.get("album"):
+                                enriched["album"] = extra["album"]
+                            if not enriched.get("duration_ms") and extra.get("duration_ms"):
+                                enriched["duration_ms"] = extra["duration_ms"]
+                            if not enriched.get("mid") and extra.get("mid"):
+                                enriched["mid"] = extra["mid"]
+                            item = enriched
+                        enriched_items.append(item)
+                    return enriched_items
+
+                merged = _dedupe_song_results(
+                    with_desktop_meta(smartbox_exact)
+                    + desktop_results
+                    + with_desktop_meta(smartbox_extra)
+                )
+                if merged:
+                    if smartbox_hit and desktop_relevant:
+                        diag["source"] = "smartbox+desktop"
+                    elif smartbox_hit:
+                        diag["source"] = "smartbox_only"
+                        degrade("smartbox_only")
+                    elif desktop_relevant:
+                        diag["source"] = "desktop"
+                    else:
+                        diag["source"] = "desktop_unverified"
+                diag["smartbox_hit"] = smartbox_hit
+                diag["desktop_relevant"] = desktop_relevant
+                diag["desktop_count"] = len(desktop_results) if desktop_relevant else 0
+                diagnostic_error = error or last_error
+                diag["error"] = str(diagnostic_error) if diagnostic_error else None
                 if merged:
                     pool_results = merged[:pool]
-                    if any(_search_hit_matches(keyword, item) for item in pool_results):
+                    if cache_allowed and (
+                        has_hit(pool_results) or has_title_hit(pool_results)
+                    ):
                         _SEARCH_CACHE[cache_key] = (
                             time.monotonic(),
                             [dict(item) for item in pool_results],
                         )
                         if len(_SEARCH_CACHE) > _SEARCH_CACHE_MAX:
-                            oldest = min(_SEARCH_CACHE, key=lambda k: _SEARCH_CACHE[k][0])
+                            oldest = min(
+                                _SEARCH_CACHE, key=lambda k: _SEARCH_CACHE[k][0]
+                            )
                             _SEARCH_CACHE.pop(oldest, None)
-                    return merged[: max(1, int(limit))]
+                    return merged[:requested_limit]
                 if error is not None:
                     raise error
                 return []
 
-            async def run_desktop() -> list[dict[str, Any]]:
+            async def run_desktop(*, quick: bool = False) -> list[dict[str, Any]]:
+                nonlocal desktop_relevant
                 desktop_results: list[dict[str, Any]] = []
                 if not keyword:
                     return desktop_results
-                used_suffix = _prefer_search_suffix(keyword) and not keyword.lower().endswith("歌曲")
-                primary_query = f"{keyword} 歌曲" if used_suffix else keyword
-                if logged_in:
-                    desktop_results = await desktop(
-                        primary_query, credential=credential, retry_on_limit=used_suffix
+                if quick:
+                    # smartbox 已命中时只补桌面最相关的查询，不再连发 full/title/后缀
+                    # 多轮请求；2001 时也不在宽限期内反复重试。普通歌名仍优先纯歌名，
+                    # 但 "AI" 这类短拉丁标题会退化成拼音联想，因此保留 "歌名 歌手"
+                    # 原查询和 "歌名 歌曲" 两个后备，避免纯歌名 smartbox 的跑偏结果
+                    # 让桌面完全不验证歌手。
+                    if (
+                        title_query
+                        and _prefer_search_suffix(title_query)
+                        and _query_key(title_query) != _query_key(keyword)
+                    ):
+                        quick_queries = [keyword, title_query]
+                    else:
+                        quick_queries = [title_query or keyword]
+                    seen_queries: set[str] = set()
+                    for raw_query in quick_queries:
+                        query_text = desktop_query(raw_query)
+                        query_key = _query_key(query_text)
+                        if not query_text or query_key in seen_queries:
+                            continue
+                        seen_queries.add(query_key)
+                        query_results = await try_query(
+                            raw_query, retry_on_limit=False
+                        )
+                        if query_results:
+                            is_title_query = (
+                                bool(title_query)
+                                and _query_key(raw_query) == _query_key(title_query)
+                            )
+                            relevant = has_hit(query_results) or (
+                                is_title_query and has_title_hit(query_results)
+                            )
+                            if relevant:
+                                desktop_results = _dedupe_song_results(
+                                    query_results + desktop_results
+                                )
+                                desktop_relevant = True
+                                return desktop_results
+                            desktop_results = _dedupe_song_results(
+                                desktop_results + query_results
+                            )
+                        if rate_limited():
+                            break
+                    desktop_relevant = has_hit(desktop_results) or has_title_hit(
+                        desktop_results
                     )
-                primary_has_results = bool(desktop_results)
-                if not has_hit(desktop_results) and not (
-                    logged_in and primary_has_results and not used_suffix
+                    return _dedupe_song_results(desktop_results)
+                desktop_results = await try_query(keyword)
+                if has_hit(desktop_results):
+                    desktop_relevant = True
+                    return _dedupe_song_results(desktop_results)
+                if rate_limited():
+                    return _dedupe_song_results(desktop_results)
+
+                # 完整查询（含 " - " 歌手后缀等）未命中时，用纯歌名再搜一次。
+                if (
+                    title_query
+                    and _query_key(desktop_query(title_query))
+                    != _query_key(desktop_query(keyword))
+                    and deadline - time.monotonic() > 0.3
                 ):
-                    # 匿名完整曲库搜索：既是未登录时的主路径，也是登录态搜索失败/为空时的兜底。
-                    # 登录态已返回非空但不相关的结果时跳过匿名主关键词（多半同样是拼音联想），
-                    # 直接进入后缀补搜，减少一次可能触发匿名 2001 风控的请求。
-                    anonymous_results = await desktop(
-                        primary_query, credential=None, retry_on_limit=used_suffix
-                    )
-                    if anonymous_results:
-                        desktop_results = anonymous_results + desktop_results
-                if not has_hit(desktop_results) and not used_suffix and not keyword.lower().endswith("歌曲"):
-                    # 服务端把纯短拉丁词当拼音/热词时，追加通用词恢复按歌名搜索（"AI 歌曲" 可稳定返回 薛之谦《AI》）。
-                    alt_query = f"{keyword} 歌曲"
-                    suffix_credential = credential if logged_in else None
-                    alt_results = await desktop(alt_query, credential=suffix_credential, retry_on_limit=True)
+                    title_results = await try_query(title_query)
+                    if title_results:
+                        desktop_results = _dedupe_song_results(
+                            title_results + desktop_results
+                        )
+                        if has_hit(title_results) or has_title_hit(title_results):
+                            desktop_relevant = True
+                            return desktop_results
+                    if rate_limited():
+                        return _dedupe_song_results(desktop_results)
+
+                # 服务端把纯短拉丁词当拼音/热词时，追加通用词恢复按歌名搜索
+                # （"AI 歌曲" 可稳定返回 薛之谦《AI》）。
+                if (
+                    not _prefer_search_suffix(keyword)
+                    and not keyword.lower().endswith("歌曲")
+                    and not has_hit(desktop_results)
+                    and deadline - time.monotonic() > 0.3
+                ):
+                    alt_results = await try_query(f"{keyword} 歌曲")
                     if alt_results and has_hit(alt_results):
-                        desktop_results = alt_results + desktop_results
-                    elif alt_results and not desktop_results:
+                        desktop_results = _dedupe_song_results(
+                            alt_results + desktop_results
+                        )
+                        desktop_relevant = True
+                        return desktop_results
+                    if alt_results and not desktop_results:
                         desktop_results = alt_results
-                    if not has_hit(desktop_results) and suffix_credential is not None:
-                        # 登录态后缀补搜没拿到相关结果时，再用匿名后缀兜底一次。
-                        anonymous_alt = await desktop(alt_query, credential=None, retry_on_limit=True)
-                        if anonymous_alt and has_hit(anonymous_alt):
-                            desktop_results = anonymous_alt + desktop_results
-                        elif anonymous_alt and not desktop_results:
-                            desktop_results = anonymous_alt
-                return desktop_results
+                    if rate_limited():
+                        return _dedupe_song_results(desktop_results)
+
+                # 纯歌名查询没有直接命中时，再试 "纯歌名 歌曲"。
+                if (
+                    title_query
+                    and not has_title_hit(desktop_results)
+                    and not rate_limited()
+                    and not _prefer_search_suffix(title_query)
+                    and not title_query.lower().endswith("歌曲")
+                    and deadline - time.monotonic() > 0.3
+                ):
+                    alt_title = f"{title_query} 歌曲"
+                    if _query_key(desktop_query(alt_title)) != _query_key(
+                        desktop_query(keyword)
+                    ):
+                        alt_title_results = await try_query(alt_title)
+                        if alt_title_results and has_title_hit(alt_title_results):
+                            desktop_results = _dedupe_song_results(
+                                alt_title_results + desktop_results
+                            )
+                            desktop_relevant = True
+                            return desktop_results
+                        if alt_title_results and not desktop_results:
+                            desktop_results = alt_title_results
+
+                desktop_relevant = has_hit(desktop_results) or has_title_hit(
+                    desktop_results
+                )
+                return _dedupe_song_results(desktop_results)
 
             async def stop_task(task: asyncio.Task[Any]) -> None:
                 if not task.done():
@@ -899,14 +1311,20 @@ class QQMusicClient:
                     except BaseException:
                         pass
 
-            # 1) 先等 smartbox（短超时）：拿到相关命中就走快路径，不再被慢的桌面搜索拖到整体超时。
+            # 1) 先等 smartbox（短超时）。
             smartbox_task = asyncio.create_task(
-                self._search_smartbox(http, keyword, max(int(limit), 4))
+                self._search_smartbox(http, keyword, max(requested_limit, 4))
             )
-            smartbox_results: list[dict[str, Any]] = []
+            smartbox_raw: list[dict[str, Any]] = []
             smartbox_error: QQMusicError | None = None
             try:
-                smartbox_results = await asyncio.wait_for(smartbox_task, timeout=2.5)
+                smartbox_raw = await asyncio.wait_for(
+                    smartbox_task,
+                    timeout=min(
+                        SMARTBOX_TIMEOUT_SECONDS,
+                        max(0.1, deadline - time.monotonic()),
+                    ),
+                )
             except QQMusicError as exc:
                 smartbox_error = exc
             except (asyncio.TimeoutError, TimeoutError):
@@ -917,18 +1335,71 @@ class QQMusicClient:
                 raise
 
             # smartbox 对短拉丁词会按拼音联想返回与查询无关的热门歌（"AI" → 爱错/爱在西元前…）。
-            # 只保留真正命中查询词元的建议结果，避免把噪声当成搜索命中，也避免桌面搜索
-            # 被风控（2001）时掩盖错误、让上层误以为“搜到 4 条但都不匹配”。
-            smartbox_results = [
-                item for item in smartbox_results if _search_hit_matches(keyword, item)
+            # 只保留真正命中查询词元的建议结果，避免把噪声当成搜索命中。
+            smartbox_exact = [
+                item for item in smartbox_raw if _search_hit_matches(keyword, item)
             ]
-            if smartbox_results:
-                # 2a) smartbox 已命中：并发跑桌面搜索补全候选，但最多只等 1.5 秒宽限，超时立刻取消返回。
-                desktop_task = asyncio.create_task(run_desktop())
+            title_query = (
+                _title_query_from_items(keyword, smartbox_exact)
+                or _search_title_query(keyword)
+            )
+            if title_query and _query_key(title_query) == _query_key(keyword):
+                title_query = ""
+
+            # 2) “歌名 歌手” smartbox 通常只给 1 条；用纯歌名再查一次拿到 4 条相关版本。
+            # 额外建议失败不影响主结果，也不占太多预算。
+            smartbox_extra: list[dict[str, Any]] = []
+            if (
+                title_query
+                and _query_key(title_query) != _query_key(keyword)
+                and deadline - time.monotonic() > 0.3
+            ):
+                extra_task = asyncio.create_task(
+                    self._search_smartbox(
+                        http, title_query, max(requested_limit, 4)
+                    )
+                )
+                try:
+                    extra_raw = await asyncio.wait_for(
+                        extra_task,
+                        timeout=min(
+                            1.5,
+                            max(0.1, deadline - time.monotonic()),
+                        ),
+                    )
+                    smartbox_extra = [
+                        item
+                        for item in extra_raw
+                        if _search_hit_matches(title_query, item)
+                    ]
+                except (QQMusicError, asyncio.TimeoutError, TimeoutError):
+                    smartbox_extra = []
+                except asyncio.CancelledError:
+                    await stop_task(extra_task)
+                    raise
+                await stop_task(extra_task)
+            if smartbox_extra:
+                known_ids = {item.get("id") for item in smartbox_exact}
+                smartbox_extra = [
+                    item
+                    for item in _dedupe_song_results(smartbox_extra)
+                    if item.get("id") not in known_ids
+                ]
+            smartbox_hit = bool(smartbox_exact or smartbox_extra)
+            diag["smartbox_hit"] = smartbox_hit
+            diag["smartbox_count"] = len(smartbox_exact) + len(smartbox_extra)
+
+            if smartbox_hit:
+                # 3a) smartbox 已命中：只补一次桌面查询并最多等 2.5 秒宽限，超时立即取消。
+                desktop_task = asyncio.create_task(run_desktop(quick=True))
                 desktop_results: list[dict[str, Any]] = []
                 try:
                     desktop_results = await asyncio.wait_for(
-                        asyncio.shield(desktop_task), timeout=1.5
+                        asyncio.shield(desktop_task),
+                        timeout=min(
+                            SMARTBOX_HIT_DESKTOP_GRACE_SECONDS,
+                            max(0.1, deadline - time.monotonic()),
+                        ),
                     )
                 except (asyncio.TimeoutError, TimeoutError, QQMusicError):
                     desktop_results = []
@@ -938,12 +1409,19 @@ class QQMusicClient:
                 except Exception:
                     desktop_results = []
                 await stop_task(desktop_task)
-                if not has_hit(desktop_results):
+                if not desktop_relevant:
+                    # 超时被取消或只返回不相关候选时，绝不用它污染 smartbox 命中。
                     desktop_results = []
-                return finalize(desktop_results, smartbox_results, None)
+                return finalize(
+                    desktop_results,
+                    smartbox_exact,
+                    smartbox_extra,
+                    None,
+                    cache_allowed=desktop_relevant,
+                )
 
-            # 2b) smartbox 没有相关命中：走桌面完整曲库搜索（登录/匿名/后缀补搜）。
-            desktop_task = asyncio.create_task(run_desktop())
+            # 3b) smartbox 没有相关命中：走桌面完整曲库搜索（匿名优先/登录兜底/纯歌名/后缀）。
+            desktop_task = asyncio.create_task(run_desktop(quick=False))
             try:
                 desktop_results = await desktop_task
             except QQMusicError as exc:
@@ -957,7 +1435,13 @@ class QQMusicClient:
             error = last_error if last_error is not None else (
                 None if desktop_ok else smartbox_error
             )
-            return finalize(desktop_results, smartbox_results, error)
+            return finalize(
+                desktop_results,
+                smartbox_exact,
+                smartbox_extra,
+                error,
+                cache_allowed=desktop_relevant,
+            )
 
     def _pick_result(self, track: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, Any] | None:
         if not results:

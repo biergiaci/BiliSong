@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import re
+import socket
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -25,6 +28,20 @@ PAGE_RE = re.compile(r"[?&]p=(\d+)", re.IGNORECASE)
 REPLY_API_URL = "https://api.bilibili.com/x/v2/reply"
 REPLY_REPLY_API_URL = "https://api.bilibili.com/x/v2/reply/reply"
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+IMAGE_ALLOWED_DOMAINS = ("hdslb.com", "biliimg.com", "bilibili.com")
+IMAGE_ALLOWED_CONTENT_TYPES = frozenset({
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+    "image/bmp",
+})
+IMAGE_MAX_BYTES = 10 * 1024 * 1024
+IMAGE_MAX_REDIRECTS = 5
+_IMAGE_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 # 歌单续帖的“行首时间轴”：0:00 / 2:07:46 / [01:02:03] / (1:02) 等。
 _PLAYLIST_LINE_TS_RE = re.compile(
     r"^\s*[\[\(（【]?\s*(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?(?!\d)"
@@ -344,14 +361,130 @@ async def fetch_video_info(url_or_text: str, cookie: str | None = None) -> dict[
     }
 
 
-async def fetch_image_bytes(url: str) -> tuple[bytes, str]:
-    target = (url or "").strip()
+def _normalize_image_url(url: str) -> tuple[str, str, int]:
+    target = str(url or "").strip()
     if target.startswith("//"):
         target = "https:" + target
-    elif target.startswith("http://"):
-        target = "https://" + target[len("http://"):]
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, headers=BILI_HEADERS, trust_env=False) as client:
-        resp = await client.get(target)
-        resp.raise_for_status()
-        content_type = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
-        return resp.content, content_type
+    if not target:
+        raise ValueError("无效的图片地址")
+    try:
+        raw = urlsplit(target)
+    except ValueError as exc:
+        raise ValueError("无效的图片地址") from exc
+    if raw.scheme.lower() not in ("http", "https"):
+        raise ValueError("无效的图片地址")
+    if raw.username is not None or raw.password is not None or "@" in raw.netloc:
+        raise ValueError("无效的图片地址")
+    try:
+        parsed = httpx.URL(target)
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise ValueError("无效的图片地址") from exc
+    if parsed.scheme not in ("http", "https") or parsed.userinfo:
+        raise ValueError("无效的图片地址")
+    try:
+        port = parsed.port
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise ValueError("图片地址端口无效") from exc
+    if port is not None and (not 1 <= port <= 65535 or port not in (80, 443)):
+        raise ValueError("图片地址端口无效")
+    host = (parsed.host or "").strip().lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or len(host) > 253:
+        raise ValueError("无效的图片地址")
+    if any(not _HOST_LABEL_RE.fullmatch(label) for label in host.split(".")):
+        raise ValueError("无效的图片地址")
+    if not any(host == domain or host.endswith("." + domain) for domain in IMAGE_ALLOWED_DOMAINS):
+        raise ValueError("仅支持代理 B 站图片")
+    if parsed.scheme == "http":
+        parsed = parsed.copy_with(scheme="https")
+        host = (parsed.host or "").strip().lower().rstrip(".")
+        if not host:
+            raise ValueError("无效的图片地址")
+    return str(parsed), host, parsed.port or 443
+
+
+async def _resolve_image_host_ips(host: str, port: int) -> list[str]:
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addresses: list[str] = []
+    for info in infos:
+        try:
+            address = str(info[4][0])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if address and address not in addresses:
+            addresses.append(address)
+    return addresses
+
+
+def _is_public_image_ip(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    )
+
+
+async def _validated_image_url(url: str) -> str:
+    target, host, port = _normalize_image_url(url)
+    try:
+        addresses = await _resolve_image_host_ips(host, port)
+    except (OSError, socket.gaierror) as exc:
+        raise RuntimeError(f"图片域名解析失败：{host}") from exc
+    if not addresses:
+        raise RuntimeError(f"图片域名解析失败：{host}")
+    if not all(_is_public_image_ip(address) for address in addresses):
+        raise ValueError("图片地址不允许访问本机或内网")
+    return target
+
+
+async def _fetch_image_with_client(client: httpx.AsyncClient, url: str) -> tuple[bytes, str]:
+    current = url
+    for hop in range(IMAGE_MAX_REDIRECTS + 1):
+        current = await _validated_image_url(current)
+        async with client.stream("GET", current, follow_redirects=False) as resp:
+            if resp.status_code in _IMAGE_REDIRECT_STATUSES:
+                if hop >= IMAGE_MAX_REDIRECTS:
+                    raise RuntimeError("图片重定向次数过多")
+                location = resp.headers.get("location")
+                if not location:
+                    raise RuntimeError("图片重定向缺少目标地址")
+                current = str(resp.url.join(location))
+                continue
+            resp.raise_for_status()
+            content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if content_type not in IMAGE_ALLOWED_CONTENT_TYPES:
+                raise RuntimeError(f"图片响应类型不受支持：{content_type or '未声明'}")
+            try:
+                declared = int(resp.headers.get("content-length") or 0)
+            except (TypeError, ValueError):
+                declared = 0
+            if declared > IMAGE_MAX_BYTES:
+                raise RuntimeError(f"图片大小超过限制（{IMAGE_MAX_BYTES} 字节）")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > IMAGE_MAX_BYTES:
+                    raise RuntimeError(f"图片大小超过限制（{IMAGE_MAX_BYTES} 字节）")
+                chunks.append(chunk)
+            return b"".join(chunks), content_type
+    raise RuntimeError("图片重定向次数过多")
+
+
+async def fetch_image_bytes(url: str) -> tuple[bytes, str]:
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=False, headers=BILI_HEADERS, trust_env=False) as client:
+        return await _fetch_image_with_client(client, url)

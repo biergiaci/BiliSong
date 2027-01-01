@@ -7,7 +7,9 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -200,10 +202,28 @@ def _mobile_mode() -> bool:
 
 
 def _load_resona() -> tuple[Any, Any]:
-    """延迟导入，避免页面启动时就加载 librosa/numba 等重依赖。"""
-    from resona.pipeline import run_pipeline
-    from resona.tracklist import build_tracklist
-    return run_pipeline, build_tracklist
+    """延迟导入，避免页面启动时就加载 librosa/numba 等重依赖。
+
+    便携版/未做 editable 安装时 ``resona`` 可能不在 sys.path；此时退回到仓库
+    自带的 third_party/resona/src。其他依赖缺失（如 librosa）不做兜底。
+    """
+    try:
+        from resona.pipeline import run_pipeline
+        from resona.tracklist import build_tracklist
+        return run_pipeline, build_tracklist
+    except ModuleNotFoundError as first_error:
+        missing = str(getattr(first_error, "name", "") or "")
+        if missing != "resona" and not missing.startswith("resona."):
+            raise
+        bundled = Path(__file__).resolve().parent.parent / "third_party" / "resona" / "src"
+        if not bundled.is_dir():
+            raise
+        bundled_text = str(bundled)
+        if bundled_text not in sys.path:
+            sys.path.insert(0, bundled_text)
+        from resona.pipeline import run_pipeline
+        from resona.tracklist import build_tracklist
+        return run_pipeline, build_tracklist
 
 
 def _short_exc(exc: Exception, limit: int = 120) -> str:
@@ -224,9 +244,114 @@ def _patch_source_from_meta(report: dict[str, Any], meta: dict[str, Any]) -> Non
         source["duration_seconds"] = meta["duration"]
 
 
+def _notify(on_progress: Callable[[str], None] | None, message: str) -> None:
+    """进度回调只是 UI 更新；回调自身报错不能中断识别或吞掉真正的异常。"""
+    if on_progress and message:
+        try:
+            on_progress(message)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _report_has_match(report: dict[str, Any] | None) -> bool:
+    """报告里是否有可信的命中原曲（而不是只有模糊线索）。"""
+    if not isinstance(report, dict):
+        return False
+    verdict = str(report.get("verdict") or "").strip().upper()
+    if verdict in {"VERIFIED_MASTER", "VERIFIED_MODIFIED", "MELODY_MATCH", "MATCH_FOUND"}:
+        return True
+    winner = report.get("winner")
+    if isinstance(winner, dict) and (
+        winner.get("candidate_title") or winner.get("candidate_artist")
+    ):
+        return True
+    # CLUES_FOUND/UNIDENTIFIED 里的 fingerprint_candidates 只是未经确认的候选，
+    # 不能当作命中提前返回，否则会跳过网易云指纹二次识别。
+    return False
+
+
+def _report_has_clues(report: dict[str, Any] | None) -> bool:
+    """报告里是否有任何可用于后续搜索的线索（命中、候选、弹幕/BGM 标签）。"""
+    if not isinstance(report, dict):
+        return False
+    if _report_has_match(report):
+        return True
+    if report.get("fingerprint_candidates") or report.get("clues") or report.get("suggested_queries"):
+        return True
+    source = report.get("source")
+    if isinstance(source, dict) and (source.get("tags") or source.get("bgm_tags")):
+        return True
+    return False
+
+
+def _entries_have_content(entries: Any) -> bool:
+    for entry in entries or []:
+        if dataclasses.is_dataclass(entry):
+            entry = dataclasses.asdict(entry)
+        if isinstance(entry, dict) and str(entry.get("title") or "").strip():
+            return True
+    return False
+
+
+def _build_tracklist_report(
+    source: Any,
+    entries: Any,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    source_dict = dataclasses.asdict(source) if dataclasses.is_dataclass(source) else dict(source or {})
+    entry_list = [
+        dataclasses.asdict(e) if dataclasses.is_dataclass(e) else dict(e)
+        for e in (entries or [])
+        if isinstance(e, dict) or dataclasses.is_dataclass(e)
+    ]
+    report = {"source": source_dict, "entries": entry_list}
+    if meta:
+        _patch_source_from_meta(report, meta)
+    return report
+
+
+async def _recognize_single_ncm(
+    target: str,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """桌面端 resona 失败/无命中时的网易云音频指纹兜底（移动端同一条实现）。"""
+    from backend import mobile_recognizer
+
+    func = getattr(mobile_recognizer, "recognize_single", None)
+    if not callable(func):
+        raise RuntimeError("当前安装缺少网易云音频指纹兜底接口")
+    return await func(target, on_progress=on_progress)
+
+
+async def _recognize_tracklist_ncm(
+    target: str,
+    *,
+    max_segments: int,
+    step_seconds: float,
+    window_seconds: float,
+    time_budget_seconds: float | None,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    from backend import mobile_recognizer
+
+    func = getattr(mobile_recognizer, "recognize_tracklist", None)
+    if not callable(func):
+        raise RuntimeError("当前安装缺少网易云分段指纹扫描接口")
+    return await func(
+        target,
+        max_segments=max_segments,
+        step_seconds=step_seconds,
+        window_seconds=window_seconds,
+        time_budget_seconds=time_budget_seconds,
+        on_progress=on_progress,
+    )
+
+
 async def _download_audio_fallback(
     target: str,
     on_progress: Callable[[str], None] | None = None,
+    *,
+    time_budget_seconds: float | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """用移动端那套多线路下载（DASH 候选 + html5 durl）把音频落到本地，返回 (路径, 临时目录, 视频元信息)。
 
@@ -238,17 +363,50 @@ async def _download_audio_fallback(
     root = Path(__file__).resolve().parent.parent
     data_dir = Path(os.environ.get("BILISONG_DATA") or (root / "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
-    if on_progress:
-        on_progress("正在用备用链路下载音频…")
+    _notify(on_progress, "正在用备用链路下载音频…")
+    if time_budget_seconds is not None and float(time_budget_seconds) <= 0:
+        raise RuntimeError("备用音频下载失败：音频阶段时间预算已用完")
     meta = await mobile_recognizer._resolve_audio(target)
     workdir = tempfile.mkdtemp(prefix="bilisong_audio_", dir=str(data_dir))
     audio_path = Path(workdir) / "audio.m4a"
     try:
-        await mobile_recognizer._download_audio(meta["candidates"], audio_path)
-    except Exception:
+        refresh = getattr(mobile_recognizer, "_download_audio_with_refresh", None)
+        if callable(refresh):
+            # 移动端新链路自带下载硬时限，失败后会重新解析一次 playurl 再重试；
+            # 这里复用同一实现，并把调用方剩余的音频阶段预算传进去。
+            hard_timeout = float(getattr(mobile_recognizer, "_DOWNLOAD_HARD_TIMEOUT_SECONDS", 300.0))
+            budget = (
+                hard_timeout
+                if time_budget_seconds is None
+                else max(0.0, min(hard_timeout, float(time_budget_seconds)))
+            )
+            try:
+                meta = await refresh(target, meta, audio_path, time.monotonic() + budget)
+            except Exception as download_error:  # noqa: BLE001
+                raise RuntimeError(f"备用音频下载失败：{_short_exc(download_error, 300)}") from download_error
+        else:
+            # 兼容旧版 mobile_recognizer：没有带刷新重试的下载入口时在这里做一次重解析。
+            if time_budget_seconds is not None and float(time_budget_seconds) <= 0:
+                raise RuntimeError("备用音频下载失败：音频阶段时间预算已用完")
+            try:
+                await mobile_recognizer._download_audio(meta["candidates"], audio_path)
+            except Exception as first_download_error:  # noqa: BLE001
+                # playurl 签名/节点可能已过期：重新解析一次拿新地址，再用全部候选兜底。
+                _notify(on_progress, "备用音频节点均失败，正在重新解析播放地址后重试…")
+                try:
+                    refreshed = await mobile_recognizer._resolve_audio(target)
+                    await mobile_recognizer._download_audio(refreshed["candidates"], audio_path)
+                except Exception as second_download_error:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"备用音频下载失败：{_short_exc(first_download_error, 200)}；"
+                        f"重新解析后仍失败：{_short_exc(second_download_error, 200)}"
+                    ) from second_download_error
+                meta = refreshed
+        return str(audio_path), workdir, meta
+    except BaseException:
+        # 包括任务取消（CancelledError）在内，失败时都不能把临时目录留在 data/ 下。
         shutil.rmtree(workdir, ignore_errors=True)
         raise
-    return str(audio_path), workdir, meta
 
 
 async def recognize_single(
@@ -256,42 +414,93 @@ async def recognize_single(
     *,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """对单个视频/音频跑完整识曲流水线，返回 Resona 的 JSON 字典。"""
+    """对单个视频/音频跑完整识曲流水线，返回 Resona 的 JSON 字典。
+
+    降级顺序：Resona 官方链路 → 备用多线路下载 + 本地 Resona → 网易云音频指纹
+    （多窗口）。前一级“能跑但没命中”时继续下一级；全部失败才报错，且错误信息
+    区分是引擎加载、音频下载、识曲还是指纹兜底失败。
+    """
     if _mobile_mode():
         from backend.mobile_recognizer import recognize_single as recognize_single_mobile
 
         return await recognize_single_mobile(target, on_progress=on_progress)
-    run_pipeline, _ = _load_resona()
+
+    errors: list[str] = []
+    run_pipeline: Any = None
     try:
-        report = await run_pipeline(
-            target,
-            engines=["shazam", "ncm"],
-            use_demucs=False,
-            on_progress=on_progress,
-        )
-        return report.to_dict()
-    except Exception as first_error:  # noqa: BLE001
-        if on_progress:
-            on_progress(f"官方链路获取音频失败（{_short_exc(first_error)}），改用备用链路重试…")
-        workdir = ""
+        run_pipeline, _ = _load_resona()
+    except Exception as load_error:  # noqa: BLE001
+        errors.append(f"Resona 识曲引擎不可用（{_short_exc(load_error, 200)}）")
+        _notify(on_progress, f"Resona 识曲引擎不可用（{_short_exc(load_error)}），改用网易云指纹兜底…")
+
+    report_dict: dict[str, Any] | None = None
+    if run_pipeline is not None:
         try:
-            local_audio, workdir, meta = await _download_audio_fallback(target, on_progress)
             report = await run_pipeline(
-                local_audio,
+                target,
                 engines=["shazam", "ncm"],
                 use_demucs=False,
                 on_progress=on_progress,
             )
-            data = report.to_dict()
-            _patch_source_from_meta(data, meta)
-            return data
-        except Exception as second_error:  # noqa: BLE001
-            raise RuntimeError(
-                f"音频获取失败：{_short_exc(first_error, 200)}；备用链路：{_short_exc(second_error, 200)}"
-            ) from second_error
-        finally:
-            if workdir:
-                shutil.rmtree(workdir, ignore_errors=True)
+            report_dict = report.to_dict()
+        except Exception as first_error:  # noqa: BLE001
+            errors.append(f"官方识曲链路失败（{_short_exc(first_error, 200)}）")
+            _notify(
+                on_progress,
+                f"官方识曲链路失败（{_short_exc(first_error)}），改用备用下载链路重试…",
+            )
+            workdir = ""
+            try:
+                try:
+                    local_audio, workdir, meta = await _download_audio_fallback(target, on_progress)
+                except Exception as download_error:  # noqa: BLE001
+                    errors.append(f"备用下载失败（{_short_exc(download_error, 200)}）")
+                else:
+                    try:
+                        report = await run_pipeline(
+                            local_audio,
+                            engines=["shazam", "ncm"],
+                            use_demucs=False,
+                            on_progress=on_progress,
+                        )
+                        data = report.to_dict()
+                        _patch_source_from_meta(data, meta)
+                        report_dict = data
+                    except Exception as local_error:  # noqa: BLE001
+                        errors.append(f"备用本地识曲失败（{_short_exc(local_error, 200)}）")
+            finally:
+                if workdir:
+                    shutil.rmtree(workdir, ignore_errors=True)
+
+        if report_dict is not None and _report_has_match(report_dict):
+            return report_dict
+
+    _notify(
+        on_progress,
+        "Resona 未确认命中，改用网易云音频指纹（多窗口）兜底…"
+        if report_dict is not None
+        else "改用网易云音频指纹（多窗口）兜底…",
+    )
+    try:
+        ncm_report = await _recognize_single_ncm(target, on_progress=on_progress)
+    except Exception as ncm_error:  # noqa: BLE001
+        errors.append(f"网易云指纹兜底失败（{_short_exc(ncm_error, 200)}）")
+        if report_dict is not None:
+            _notify(on_progress, f"网易云指纹兜底失败（{_short_exc(ncm_error)}），保留 Resona 已有线索…")
+            return report_dict
+        raise RuntimeError("音频识别失败：" + "；".join(errors)) from ncm_error
+
+    if _report_has_match(ncm_report):
+        return ncm_report
+    if isinstance(ncm_report, dict) and ncm_report.get("rate_limited"):
+        _notify(on_progress, "网易云指纹接口临时限流，未能完成兜底识别…")
+    if report_dict is not None and _report_has_clues(report_dict):
+        return report_dict
+    if isinstance(ncm_report, dict):
+        return ncm_report
+    if report_dict is not None:
+        return report_dict
+    raise RuntimeError("音频识别失败：" + "；".join(errors or ["所有识曲引擎均未返回结果"]))
 
 
 async def recognize_tracklist(
@@ -304,7 +513,12 @@ async def recognize_tracklist(
     time_budget_seconds: float | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """对长视频/长音频分段识别，返回带时间轴的曲目列表。"""
+    """对长视频/长音频分段识别，返回带时间轴的曲目列表。
+
+    长计划/显式移动扫描直接走网易云指纹；短/中计划先走 Resona，失败或没有任何
+    有效条目时再用网易云指纹按同一份分段计划补扫。预算会扣除 Resona 已经花掉的
+    时间，避免兜底扫描突破音频阶段上限。
+    """
     requested = max(1, min(AUDIO_COVERAGE_MAX_SEGMENTS, int(max_segments)))
     # 移动端本来就走纯 NCM 扫描；桌面端的长视频自适应计划（或 >18 段的新计划）也走
     # 同一条解码/指纹链路：它只下载压缩音频并按窗口解码，不必把 4 小时音轨展开成
@@ -321,7 +535,16 @@ async def recognize_tracklist(
             time_budget_seconds=time_budget_seconds,
             on_progress=on_progress,
         )
-    _, build_tracklist = _load_resona()
+
+    started_at = time.monotonic()
+    errors: list[str] = []
+    build_tracklist: Any = None
+    try:
+        _, build_tracklist = _load_resona()
+    except Exception as load_error:  # noqa: BLE001
+        errors.append(f"Resona 识曲引擎不可用（{_short_exc(load_error, 200)}）")
+        _notify(on_progress, f"Resona 识曲引擎不可用（{_short_exc(load_error)}），改用网易云指纹分段扫描…")
+
     kwargs = dict(
         step_seconds=step_seconds,
         window_seconds=window_seconds,
@@ -331,30 +554,80 @@ async def recognize_tracklist(
         use_silence_gaps=False,
         on_progress=on_progress,
     )
-    workdir = ""
-    meta: dict[str, Any] = {}
-    try:
-        source, entries = await build_tracklist(target, **kwargs)
-    except Exception as first_error:  # noqa: BLE001
-        if on_progress:
-            on_progress(f"官方链路获取音频失败（{_short_exc(first_error)}），改用备用链路重试…")
+    resona_report: dict[str, Any] | None = None
+    if build_tracklist is not None:
         try:
-            local_audio, workdir, meta = await _download_audio_fallback(target, on_progress)
-            source, entries = await build_tracklist(local_audio, **kwargs)
-        except Exception as second_error:  # noqa: BLE001
-            raise RuntimeError(
-                f"音频获取失败：{_short_exc(first_error, 200)}；备用链路：{_short_exc(second_error, 200)}"
-            ) from second_error
-        finally:
-            if workdir:
-                shutil.rmtree(workdir, ignore_errors=True)
-    source_dict = dataclasses.asdict(source) if dataclasses.is_dataclass(source) else dict(source or {})
-    if meta:
-        _patch_source_from_meta({"source": source_dict}, meta)
-    return {
-        "source": source_dict,
-        "entries": [dataclasses.asdict(e) if dataclasses.is_dataclass(e) else dict(e) for e in entries],
-    }
+            source, entries = await build_tracklist(target, **kwargs)
+            resona_report = _build_tracklist_report(source, entries)
+        except Exception as first_error:  # noqa: BLE001
+            errors.append(f"官方识曲链路失败（{_short_exc(first_error, 200)}）")
+            _notify(
+                on_progress,
+                f"官方识曲链路失败（{_short_exc(first_error)}），改用备用下载链路重试…",
+            )
+            workdir = ""
+            meta: dict[str, Any] = {}
+            try:
+                try:
+                    fallback_budget: float | None = None
+                    if time_budget_seconds is not None:
+                        fallback_budget = max(
+                            0.0, float(time_budget_seconds) - (time.monotonic() - started_at)
+                        )
+                    local_audio, workdir, meta = await _download_audio_fallback(
+                        target, on_progress, time_budget_seconds=fallback_budget
+                    )
+                except Exception as download_error:  # noqa: BLE001
+                    errors.append(f"备用下载失败（{_short_exc(download_error, 200)}）")
+                else:
+                    try:
+                        source, entries = await build_tracklist(local_audio, **kwargs)
+                        resona_report = _build_tracklist_report(source, entries, meta)
+                    except Exception as local_error:  # noqa: BLE001
+                        errors.append(f"备用本地识曲失败（{_short_exc(local_error, 200)}）")
+            finally:
+                if workdir:
+                    shutil.rmtree(workdir, ignore_errors=True)
+
+    if resona_report is not None and _entries_have_content(resona_report.get("entries")):
+        return resona_report
+
+    remaining_budget: float | None = None
+    if time_budget_seconds is not None:
+        remaining_budget = max(0.0, float(time_budget_seconds) - (time.monotonic() - started_at))
+        if remaining_budget <= 0:
+            errors.append("音频阶段时间预算已用完，未能尝试网易云指纹兜底")
+            if resona_report is not None:
+                return resona_report
+            raise RuntimeError("音频识别失败：" + "；".join(errors))
+
+    _notify(
+        on_progress,
+        "Resona 分段未命中，改用网易云音频指纹兜底扫描…"
+        if resona_report is not None
+        else "改用网易云音频指纹分段扫描…",
+    )
+    try:
+        mobile_raw = await _recognize_tracklist_ncm(
+            target,
+            max_segments=requested,
+            step_seconds=step_seconds,
+            window_seconds=window_seconds,
+            time_budget_seconds=remaining_budget,
+            on_progress=on_progress,
+        )
+    except Exception as ncm_error:  # noqa: BLE001
+        errors.append(f"网易云指纹兜底失败（{_short_exc(ncm_error, 200)}）")
+        if resona_report is not None:
+            _notify(on_progress, f"网易云指纹兜底失败（{_short_exc(ncm_error)}），保留 Resona 已识别条目…")
+            return resona_report
+        raise RuntimeError("音频识别失败：" + "；".join(errors)) from ncm_error
+
+    if isinstance(mobile_raw, dict) and isinstance(mobile_raw.get("entries"), list):
+        return mobile_raw
+    if resona_report is not None:
+        return resona_report
+    raise RuntimeError("音频识别失败：" + "；".join(errors or ["网易云指纹兜底没有返回结果"]))
 
 
 def extract_audio_queries(report: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -363,13 +636,19 @@ def extract_audio_queries(report: dict[str, Any]) -> tuple[list[str], list[str]]
     优先级：B站“发现《歌名》”标签 > 识别到的指纹候选/胜出曲目 > 弹幕线索。
     返回 (queries, evidence)。queries 去重且保持优先级，最多 6 个。
     """
-    source = report.get("source") or {}
+    source = report.get("source")
+    if not isinstance(source, dict):
+        source = {}
     evidence: list[str] = []
     primary: list[str] = []
     secondary: list[str] = []
 
-    tags = list(source.get("tags") or [])
-    tags.extend(source.get("bgm_tags") or [])
+    def _items(value: Any) -> list[Any]:
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        return [value] if value else []
+
+    tags = _items(source.get("tags")) + _items(source.get("bgm_tags"))
     for tag in tags:
         if isinstance(tag, str):
             for m in re.finditer(r"发现\s*[《<\"]([^》>\"】]+)[》>\"】]", tag):
@@ -379,19 +658,23 @@ def extract_audio_queries(report: dict[str, Any]) -> tuple[list[str], list[str]]
                 if tag.get(key):
                     primary.append(str(tag[key]).strip())
 
-    for clue in report.get("clues") or []:
+    for clue in _items(report.get("clues")):
+        if not isinstance(clue, dict):
+            continue
         text = str(clue.get("text") or "")
         if "B站识别标签" in text or "bgm_tag" in str(clue.get("source") or ""):
             for m in re.finditer(r"发现\s*[《<\"]([^》>\"】]+)[》>\"】]", text):
                 primary.append(m.group(1).strip())
-        for q in clue.get("extracted_queries") or []:
+        for q in _items(clue.get("extracted_queries")):
             q = str(q).strip()
             if q and not re.search(r"(歌单|bgm|背景音乐|音乐)", q, re.IGNORECASE) and 1 < len(q) <= 40:
                 secondary.append(q)
         if text:
             evidence.append(f"{clue.get('source', '线索')}：{text}")
 
-    for c in report.get("fingerprint_candidates") or []:
+    for c in _items(report.get("fingerprint_candidates")):
+        if not isinstance(c, dict):
+            continue
         title = str(c.get("title") or "").strip()
         artist = str(c.get("artist") or "").strip()
         if title:
@@ -409,7 +692,9 @@ def extract_audio_queries(report: dict[str, Any]) -> tuple[list[str], list[str]]
             primary.append(f"{title} {artist}")
         evidence.append(f"指纹引擎 {c.get('source', '')}：{title} — {artist or '未知歌手'}（{c.get('plausibility_note', '')}）")
 
-    winner = report.get("winner") or {}
+    winner = report.get("winner")
+    if not isinstance(winner, dict):
+        winner = {}
     if winner.get("candidate_title"):
         primary.append(str(winner["candidate_title"]).strip())
         if winner.get("candidate_artist"):
@@ -417,7 +702,7 @@ def extract_audio_queries(report: dict[str, Any]) -> tuple[list[str], list[str]]
         if winner.get("summary"):
             evidence.append("波形验真：" + str(winner["summary"]))
 
-    for q in report.get("suggested_queries") or []:
+    for q in _items(report.get("suggested_queries")):
         secondary.append(str(q).strip())
 
     queries: list[str] = []

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import os
 import re
 import shutil
@@ -67,6 +68,9 @@ _UPOS_MIRRORS: tuple[str, ...] = (
     "upos-sz-mirrorhw.bilivideo.com",
 )
 _PROBE_RANGE_BYTES = 65536
+_PROBE_CONCURRENCY = 4
+_DOWNLOAD_HARD_TIMEOUT_SECONDS = 300.0
+_DOWNLOAD_RETRY_MIN_REMAINING_SECONDS = 5.0
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -244,24 +248,10 @@ def _ffmpeg_executable() -> str | None:
         return None
 
 
-def _decode_window(input_path: Path, output_path: Path, start_seconds: float, duration_seconds: float) -> None:
-    """把压缩音频的指定窗口解码为 16-bit WAV；Android 走 MediaCodec，桌面走 ffmpeg。"""
-    # Chaquopy 下 sys.platform 可能是 linux，用 Java 类是否可导入判断 Android。
-    java_error = ""
-    if os.environ.get("BILISONG_MOBILE") == "1":
-        try:
-            from com.bilisong.mobile import AudioDecoder  # type: ignore
-
-            ok = AudioDecoder.decodeWindow(str(input_path), str(output_path), float(start_seconds), float(duration_seconds))
-            if ok:
-                return
-            java_error = "解码器返回失败"
-        except Exception as exc:  # noqa: BLE001
-            java_error = f"{type(exc).__name__}: {str(exc).strip()[:120]}"
-    exe = _ffmpeg_executable()
-    if not exe:
-        raise RuntimeError(f"手机音频解码器不可用，无法解码音轨（{java_error or '文件可能不是有效音频'}）")
-    cmd = [
+def _ffmpeg_decode_command(
+    exe: str, input_path: Path, output_path: Path, start_seconds: float, duration_seconds: float
+) -> list[str]:
+    return [
         exe,
         "-hide_banner",
         "-loglevel",
@@ -284,12 +274,82 @@ def _decode_window(input_path: Path, output_path: Path, start_seconds: float, du
         "-y",
         str(output_path),
     ]
+
+
+def _decode_window(input_path: Path, output_path: Path, start_seconds: float, duration_seconds: float) -> None:
+    """把压缩音频的指定窗口解码为 16-bit WAV；Android 走 MediaCodec，桌面走 ffmpeg。"""
+    # Chaquopy 下 sys.platform 可能是 linux，用 Java 类是否可导入判断 Android。
+    java_error = ""
+    if os.environ.get("BILISONG_MOBILE") == "1":
+        try:
+            from com.bilisong.mobile import AudioDecoder  # type: ignore
+
+            ok = AudioDecoder.decodeWindow(str(input_path), str(output_path), float(start_seconds), float(duration_seconds))
+            if ok:
+                return
+            java_error = "解码器返回失败"
+        except Exception as exc:  # noqa: BLE001
+            java_error = f"{type(exc).__name__}: {str(exc).strip()[:120]}"
+    exe = _ffmpeg_executable()
+    if not exe:
+        raise RuntimeError(f"手机音频解码器不可用，无法解码音轨（{java_error or '文件可能不是有效音频'}）")
+    cmd = _ffmpeg_decode_command(exe, input_path, output_path, start_seconds, duration_seconds)
     proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip()[:200]
         raise RuntimeError(f"ffmpeg 解码失败（{java_error + '；' if java_error else ''}{detail or proc.returncode}）")
     if not output_path.exists() or output_path.stat().st_size <= 44:
         raise RuntimeError(f"解码结果为空（{java_error or 'ffmpeg 未输出音频'}）")
+
+
+_ORIGINAL_DECODE_WINDOW = _decode_window
+
+
+async def _decode_window_cancellable(
+    input_path: Path, output_path: Path, start_seconds: float, duration_seconds: float
+) -> None:
+    """桌面 ffmpeg 走可取消子进程；取消时 terminate/kill 并回收，避免临时目录被占用。"""
+    if _decode_window is not _ORIGINAL_DECODE_WINDOW:
+        # 测试或其他调用方替换了解码器，保持可 monkeypatch。
+        result = _decode_window(input_path, output_path, start_seconds, duration_seconds)
+        if inspect.isawaitable(result):
+            await result
+        return
+    if os.environ.get("BILISONG_MOBILE") == "1":
+        # Chaquopy 下没有 asyncio 子进程支持，Java MediaCodec 调用保持兼容路径。
+        await asyncio.to_thread(_decode_window, input_path, output_path, start_seconds, duration_seconds)
+        return
+    exe = _ffmpeg_executable()
+    if not exe:
+        raise RuntimeError("手机音频解码器不可用，无法解码音轨（ffmpeg 未找到）")
+    cmd = _ffmpeg_decode_command(exe, input_path, output_path, start_seconds, duration_seconds)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await proc.communicate()
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        raise
+    if proc.returncode != 0:
+        detail = (stderr or b"").decode("utf-8", "replace").strip()[:200]
+        raise RuntimeError(f"ffmpeg 解码失败（{detail or proc.returncode}）")
+    if not output_path.exists() or output_path.stat().st_size <= 44:
+        raise RuntimeError("解码结果为空（ffmpeg 未输出音频）")
 
 
 def _short_exc(exc: Exception) -> str:
@@ -369,11 +429,44 @@ def _durl_urls(play_data: dict[str, Any]) -> tuple[list[str], int]:
     return urls, size
 
 
+def _audition_tiers(play_data: dict[str, Any]) -> list[tuple[str, list[str], int]]:
+    """尽量从 playurl 的 audition（试听片段）中提取音频地址。
+
+    普通 UGC 通常没有 audition 字段，只有部分版权/付费音频会带试听片段；其结构可能是
+    durl，也可能在 audition 内嵌 dash。这里只做防御性解析，字段缺失或类型不符时忽略，
+    由调用方放到正常音频线路之后作为最后兜底。
+    """
+    dash = play_data.get("dash") if isinstance(play_data.get("dash"), dict) else {}
+    holders: list[dict[str, Any]] = []
+    for raw in (play_data.get("audition"), dash.get("audition")):
+        if isinstance(raw, dict):
+            holders.append(raw)
+        elif isinstance(raw, list):
+            holders.extend(item for item in raw if isinstance(item, dict))
+    tiers: list[tuple[str, list[str], int]] = []
+    seen_holders: set[int] = set()
+    for holder in holders:
+        if id(holder) in seen_holders:
+            continue
+        seen_holders.add(id(holder))
+        inner_dash = holder.get("dash") if isinstance(holder.get("dash"), dict) else None
+        dash_source = inner_dash if inner_dash is not None else (holder if holder.get("audio") else None)
+        if dash_source:
+            dash_urls = _dash_audio_urls(dash_source)
+            if dash_urls:
+                tiers.append(("audition", dash_urls, 0))
+        durl_urls, size = _durl_urls(holder)
+        if durl_urls:
+            tiers.append(("audition", durl_urls, size))
+    return tiers
+
+
 async def _resolve_audio(target: str) -> dict[str, Any]:
     """解析 BV/URL 的 B 站音频流与基础信息。
 
-    同时请求 DASH（纯音频，最小）与 html5（标准端口 upos 整段 MP4）两条线路，
-    返回按优先级排列的候选 URL 列表：DASH 在前，durl 兜底在后。
+    同时请求 DASH（纯音频，最小）、html5（标准端口 upos 整段 MP4）与普通 durl
+    三条线路（后两条经常落在不同 upos 镜像上），返回按优先级排列的候选 URL 列表：
+    DASH 在前，durl 兜底在后，audition 试听片段作为最后兜底。
     """
     bvid = await extract_bvid(target)
     page = extract_page(target)
@@ -400,14 +493,21 @@ async def _resolve_audio(target: str) -> dict[str, Any]:
             raise RuntimeError("未找到视频播放分P信息")
         playurl = "https://api.bilibili.com/x/player/playurl"
         responses = await asyncio.gather(
-            client.get(playurl, params={"bvid": bvid, "cid": cid, "fnval": 16, "fnver": 0, "fourk": 0, "qn": 80}),
+            client.get(
+                playurl,
+                params={"bvid": bvid, "cid": cid, "fnval": 16, "fnver": 0, "fourk": 0, "qn": 80, "try_look": 1},
+            ),
             client.get(playurl, params={"bvid": bvid, "cid": cid, "platform": "html5"}),
+            client.get(
+                playurl,
+                params={"bvid": bvid, "cid": cid, "qn": 16, "fnval": 0, "fnver": 0, "fourk": 0},
+            ),
             return_exceptions=True,
         )
     problems: list[str] = []
     candidates: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    for label, resp in zip(("DASH", "html5"), responses):
+    for label, resp in zip(("DASH", "html5", "durl"), responses):
         if isinstance(resp, Exception):
             problems.append(f"{label} {_short_exc(resp)}")
             continue
@@ -417,16 +517,21 @@ async def _resolve_audio(target: str) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             problems.append(f"{label} {_short_exc(exc)}")
             continue
+        if not isinstance(play_json, dict):
+            problems.append(f"{label} 返回数据格式异常")
+            continue
         if play_json.get("code") != 0:
             problems.append(f"{label} {play_json.get('message') or play_json.get('code')}")
             continue
         play_data = play_json.get("data") or {}
         dash_urls = _dash_audio_urls(play_data.get("dash") or {})
         fallback_urls, size = _durl_urls(play_data)
-        if not dash_urls and not fallback_urls:
+        tiers = [("dash", dash_urls, 0), ("durl", fallback_urls, size)]
+        tiers.extend(_audition_tiers(play_data))
+        if not any(tier_urls for _, tier_urls, _ in tiers):
             problems.append(f"{label} 未返回音频地址")
             continue
-        for tier, tier_urls, tier_size in (("dash", dash_urls, 0), ("durl", fallback_urls, size)):
+        for tier, tier_urls, tier_size in tiers:
             for url in tier_urls:
                 if url not in seen_urls:
                     seen_urls.add(url)
@@ -452,6 +557,8 @@ async def _probe_url(client: httpx.AsyncClient, url: str) -> tuple[str, bool, st
                 await resp.aread()
                 return url, False, f"HTTP {resp.status_code} {_host_of(url)}"
             content_type = (resp.headers.get("content-type") or "").lower()
+            if "text/html" in content_type or "application/json" in content_type or "text/json" in content_type:
+                return url, False, f"返回网页而非音频({_host_of(url)})"
             read = 0
             async for chunk in resp.aiter_bytes(65536):
                 read += len(chunk)
@@ -466,6 +573,7 @@ async def _probe_url(client: httpx.AsyncClient, url: str) -> tuple[str, bool, st
 
 async def _fetch_to_file(client: httpx.AsyncClient, url: str, dest: Path) -> tuple[int, int]:
     """完整下载到文件，返回 (实际字节数, 服务端声明长度)。"""
+    dest = Path(dest)
     written = 0
     async with client.stream("GET", url) as resp:
         resp.raise_for_status()
@@ -485,35 +593,116 @@ async def _download_audio(candidates: list[Any], dest: Path) -> dict[str, Any]:
     便于在手机上直接看出是端口被运营商封了还是 CDN 返回 403。
     """
     items = [c if isinstance(c, dict) else {"url": str(c), "tier": "", "expected_size": 0} for c in candidates]
+    if not items:
+        raise RuntimeError("下载音频失败：未解析到可用的音频地址")
     by_url = {item["url"]: item for item in items}
     headers = dict(BILI_HEADERS)
+    probe_gate = asyncio.Semaphore(_PROBE_CONCURRENCY)
+    remaining = list(items)
+    reachable: list[str] = []
+    failures: list[str] = []
+    errors: list[str] = []
+    ever_reachable = False
+
+    async def probe_one(client: httpx.AsyncClient, item: dict[str, Any]) -> tuple[str, bool, str]:
+        async with probe_gate:
+            return await _probe_url(client, item["url"])
+
+    # 手机上同时探测十几个节点会争抢无线链路，且被运营商封锁的 P2P-CDN 节点要等到连接超时。
+    # 因此分块探测（每块最多 _PROBE_CONCURRENCY 个），一旦块内出现可用节点就立即开始下载；
+    # 只有当已发现节点全部下载失败时，才继续探测剩余候选，兼顾首字节延迟和兜底完整性。
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(12.0, connect=6.0), follow_redirects=True, headers=headers, trust_env=False
-    ) as client:
-        probes = await asyncio.gather(*(_probe_url(client, item["url"]) for item in items))
-    reachable = [url for url, ok, _ in probes if ok]
-    failures = [note for _, ok, note in probes if not ok]
-    if not reachable:
-        summary = "；".join(dict.fromkeys(failures))
-        raise RuntimeError(f"下载音频失败：已尝试 {len(items)} 个节点均不可达（{summary}）")
-    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(15.0, connect=8.0), follow_redirects=True, headers=headers, trust_env=False
+    ) as probe_client, httpx.AsyncClient(
         timeout=httpx.Timeout(120.0, connect=10.0, read=60.0), follow_redirects=True, headers=headers, trust_env=False
-    ) as client:
-        errors = list(failures)
-        for url in reachable:
-            expected_size = int((by_url.get(url) or {}).get("expected_size") or 0)
-            try:
-                written, declared = await _fetch_to_file(client, url, dest)
-                minimum = int(declared * 0.9) if declared else 1024
-                if expected_size:
-                    minimum = max(minimum, int(expected_size * 0.9))
-                if written < minimum:
-                    errors.append(f"{_host_of(url)} 只收到 {written} 字节（预期约 {max(declared, expected_size) or '未知'}）")
-                    continue
-                return {"url": url, "host": _host_of(url), "size": written, "tier": (by_url.get(url) or {}).get("tier") or ""}
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{_host_of(url)} {_short_exc(exc)}")
-    raise RuntimeError("下载音频失败：" + "；".join(dict.fromkeys(errors)))
+    ) as download_client:
+        while True:
+            while remaining and not reachable:
+                chunk = remaining[:_PROBE_CONCURRENCY]
+                del remaining[: len(chunk)]
+                probes = await asyncio.gather(*(probe_one(probe_client, item) for item in chunk))
+                for url, ok, note in probes:
+                    if ok:
+                        reachable.append(url)
+                        ever_reachable = True
+                    else:
+                        failures.append(note)
+                        errors.append(note)
+            if not reachable:
+                if not remaining and not ever_reachable:
+                    summary = "；".join(dict.fromkeys(failures)) or "所有节点均未返回可用数据"
+                    raise RuntimeError(f"下载音频失败：已尝试 {len(items)} 个节点均不可达（{summary}）")
+                break
+            while reachable:
+                url = reachable.pop(0)
+                expected_size = int((by_url.get(url) or {}).get("expected_size") or 0)
+                try:
+                    written, declared = await _fetch_to_file(download_client, url, dest)
+                    minimum = int(declared * 0.9) if declared else 1024
+                    if expected_size:
+                        minimum = max(minimum, int(expected_size * 0.9))
+                    if written < minimum:
+                        errors.append(f"{_host_of(url)} 只收到 {written} 字节（预期约 {max(declared, expected_size) or '未知'}）")
+                        continue
+                    return {
+                        "url": url,
+                        "host": _host_of(url),
+                        "size": written,
+                        "tier": (by_url.get(url) or {}).get("tier") or "",
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{_host_of(url)} {_short_exc(exc)}")
+            if not remaining:
+                break
+    detail = "；".join(dict.fromkeys(errors)) or "所有候选节点均未返回可用的音频数据"
+    raise RuntimeError("下载音频失败：" + detail)
+
+
+async def _download_once(candidates: list[Any], dest: Path, *, timeout_seconds: float) -> None:
+    """在剩余时限内执行一次下载；超时转换为可展示且带前缀的错误。"""
+    if timeout_seconds <= 0:
+        raise RuntimeError("下载音频失败：已超过音频阶段时间预算")
+    try:
+        await asyncio.wait_for(_download_audio(candidates, dest), timeout=timeout_seconds)
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError(
+            f"下载音频失败：超过下载时限（等待 {timeout_seconds:.0f} 秒），请检查移动网络或稍后重试"
+        ) from exc
+
+
+async def _download_audio_with_refresh(
+    target: str,
+    meta: dict[str, Any],
+    dest: Path,
+    deadline: float,
+) -> dict[str, Any]:
+    """在总下载时限内下载音频；失败后重新解析一次 playurl 再试。
+
+    移动网络切换 Wi-Fi/蜂窝或签名过期时，第一次 playurl 的 CDN 地址会整体不可用。
+    重新解析能拿到新签名/新主机，且不改变 ``_download_audio(candidates, dest)`` 的
+    兼容签名（单测会直接替换该函数）。
+    """
+    remaining = deadline - time.monotonic()
+    try:
+        await _download_once(meta.get("candidates") or [], dest, timeout_seconds=remaining)
+        return meta
+    except RuntimeError as first_error:
+        remaining = deadline - time.monotonic()
+        if remaining < _DOWNLOAD_RETRY_MIN_REMAINING_SECONDS:
+            raise
+        try:
+            refreshed = await asyncio.wait_for(_resolve_audio(target), timeout=min(20.0, remaining))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"{first_error}；重新解析播放地址失败：{_short_exc(exc)}") from exc
+        candidates = refreshed.get("candidates") or []
+        if not candidates:
+            raise RuntimeError(f"{first_error}；重新解析播放地址后仍未获得可用音频")
+        remaining = deadline - time.monotonic()
+        try:
+            await _download_once(candidates, dest, timeout_seconds=remaining)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"{first_error}；重新解析播放地址后仍失败：{exc}") from exc
+        return refreshed
 
 
 class NcmRateLimitError(RuntimeError):
@@ -644,8 +833,30 @@ async def _ncm_fingerprint_match(pcm_8k: np.ndarray, duration_seconds: float, ti
                 data=params,
                 headers=headers,
             )
-        resp.raise_for_status()
-        payload = resp.json()
+        if resp.status_code == 429:
+            detail = (resp.text or "").strip().replace("\n", " ")[:80]
+            if attempt < len(_NCM_THROTTLE_RETRY_DELAYS):
+                await asyncio.sleep(_NCM_THROTTLE_RETRY_DELAYS[attempt])
+                continue
+            raise NcmRateLimitError(
+                f"网易云音频指纹接口限流（HTTP 429{f'：{detail}' if detail else ''}），请稍后重试或降低抽样强度"
+            )
+        if resp.status_code >= 400:
+            detail = (resp.text or "").strip().replace("\n", " ")[:120]
+            raise RuntimeError(
+                f"网易云音频指纹接口 HTTP {resp.status_code}" + (f"：{detail}" if detail else "")
+            )
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            snippet = (resp.text or "").strip().replace("\n", " ")[:80]
+            raise RuntimeError(
+                f"网易云音频指纹接口返回非 JSON 内容（HTTP {resp.status_code}"
+                + (f"：{snippet}" if snippet else "")
+                + "）"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise RuntimeError("网易云音频指纹接口返回的 JSON 结构异常")
         code = payload.get("code")
         if code in (None, 0, 200):
             break
@@ -665,11 +876,16 @@ async def _ncm_fingerprint_match(pcm_8k: np.ndarray, duration_seconds: float, ti
             raise NcmRateLimitError(
                 f"网易云音频指纹接口限流（{detail}），请稍后重试或降低抽样强度"
             )
-        raise RuntimeError(f"网易云音频指纹接口异常：{detail}")
-    results = (payload.get("data") or {}).get("result") or []
+            raise RuntimeError(f"网易云音频指纹接口异常：{detail}")
+    data_payload = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    results = data_payload.get("result") or []
+    if not isinstance(results, list):
+        results = []
     ranked: list[tuple[float, int, dict[str, Any]]] = []
     for index, item in enumerate(results):
-        song = item.get("song") or {}
+        if not isinstance(item, dict):
+            continue
+        song = item.get("song") if isinstance(item.get("song"), dict) else {}
         title = (song.get("name") or "").strip()
         if not title:
             continue
@@ -709,6 +925,23 @@ async def _ncm_fingerprint_match(pcm_8k: np.ndarray, duration_seconds: float, ti
     ranked.sort(key=lambda row: (row[0], row[1]))
     hits: list[dict[str, Any]] = [row[2] for row in ranked]
     return hits
+
+
+async def ncm_fingerprint_match(
+    pcm_8k: np.ndarray,
+    duration_seconds: float,
+    timeout: float = 20.0,
+) -> list[dict[str, Any]]:
+    """公开的网易云音频指纹匹配入口（供桌面端降级识别等调用方使用）。
+
+    输入为 8kHz 单声道 PCM，返回按原曲可信度排序的候选曲目。只依赖 numpy/httpx，
+    不依赖 Android 解码桥或临时文件；HTTP 429、网易云限流（含重试耗尽）统一抛
+    ``NcmRateLimitError``，非 JSON/其他 HTTP 错误抛带上下文的 ``RuntimeError``。
+    """
+    audio = np.asarray(pcm_8k, dtype=np.float32).reshape(-1)
+    if audio.size == 0:
+        raise ValueError("音频片段为空，无法提取网易云指纹")
+    return await _ncm_fingerprint_match(audio, float(duration_seconds), timeout=float(timeout))
 
 
 def _plan_segments(total_duration: float, step_seconds: float, window_seconds: float, max_segments: int) -> list[tuple[float, float]]:
@@ -759,14 +992,16 @@ async def recognize_single(target: str, *, on_progress: Callable[[str], None] | 
     meta = await _resolve_audio(target)
     data_dir = Path(os.environ.get("BILISONG_DATA") or (ROOT / "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="bilisong_audio_", dir=str(data_dir)) as td:
+    with tempfile.TemporaryDirectory(prefix="bilisong_audio_", dir=str(data_dir), ignore_cleanup_errors=True) as td:
         work = Path(td)
         audio_path = work / "audio.m4a"
-        await _download_audio(meta["candidates"], audio_path)
+        download_deadline = time.monotonic() + _DOWNLOAD_HARD_TIMEOUT_SECONDS
+        meta = await _download_audio_with_refresh(target, meta, audio_path, download_deadline)
         windows = _single_windows(float(meta.get("duration") or 0.0))
         hits: list[dict[str, Any]] = []
         errors: list[str] = []
         scanned = 0
+        rate_limited = False
         for idx, (start, win) in enumerate(windows):
             if on_progress:
                 on_progress(
@@ -774,18 +1009,31 @@ async def recognize_single(target: str, *, on_progress: Callable[[str], None] | 
                 )
             wav_path = work / f"window_{idx}.wav"
             try:
-                await asyncio.to_thread(_decode_window, audio_path, wav_path, start, win)
+                await _decode_window_cancellable(audio_path, wav_path, start, win)
                 pcm = _read_wav_8k(wav_path)
-                hits = await _ncm_fingerprint_match(pcm, win, timeout=12.0)
-                scanned += 1
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{start:.0f}s {_short_exc(exc)}")
+                errors.append(f"{start:.0f}s 解码失败：{_short_exc(exc)}")
+                hits = []
+                continue
+            # 解码成功即说明该窗口确实参与过扫描（即使指纹请求失败/被限流），
+            # 这样“全部窗口解码失败”才报错，限流或接口临时失败不会被误报为解码失败。
+            scanned += 1
+            try:
+                hits = await _ncm_fingerprint_match(pcm, win, timeout=12.0)
+            except NcmRateLimitError as exc:
+                rate_limited = True
+                errors.append(f"{start:.0f}s 指纹限流：{_short_exc(exc)}")
+                hits = []
+                break
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{start:.0f}s 指纹失败：{_short_exc(exc)}")
                 hits = []
                 continue
             if hits:
                 break
-        if not hits and scanned == 0:
-            raise RuntimeError("音频识别失败：" + "；".join(dict.fromkeys(errors)))
+        if not hits and scanned == 0 and not rate_limited:
+            detail = "；".join(dict.fromkeys(errors)) or "所有窗口均未能解码或提取指纹"
+            raise RuntimeError("音频识别失败：" + detail)
     winner: dict[str, Any] = {}
     candidates: list[dict[str, Any]] = []
     if hits:
@@ -819,6 +1067,7 @@ async def recognize_single(target: str, *, on_progress: Callable[[str], None] | 
         "fingerprint_count": len(candidates),
         "windows_scanned": scanned,
         "window_errors": errors,
+        "rate_limited": rate_limited,
     }
 
 
@@ -847,6 +1096,24 @@ async def recognize_tracklist(
             "rate_limited": False,
             "segment_errors": [],
         }
+    download_deadline = started_at + _DOWNLOAD_HARD_TIMEOUT_SECONDS
+    if time_budget_seconds is not None:
+        download_deadline = min(download_deadline, started_at + float(time_budget_seconds))
+    if download_deadline - time.monotonic() <= 0:
+        stopped_early = True
+        if on_progress:
+            on_progress(f"已达音频阶段时间预算，提前结束扫描（已扫描 0/{len(segments)} 段）")
+        return {
+            "source": _source_payload(meta),
+            "entries": entries,
+            "failed_segments": 0,
+            "total_segments": len(segments),
+            "scanned_segments": 0,
+            "hit_segments": 0,
+            "stopped_early": stopped_early,
+            "rate_limited": False,
+            "segment_errors": [],
+        }
     data_dir = Path(os.environ.get("BILISONG_DATA") or (ROOT / "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
     failed_segments = 0
@@ -855,12 +1122,12 @@ async def recognize_tracklist(
     stopped_early = False
     rate_limited = False
     segment_errors: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="bilisong_audio_", dir=str(data_dir)) as td:
+    with tempfile.TemporaryDirectory(prefix="bilisong_audio_", dir=str(data_dir), ignore_cleanup_errors=True) as td:
         work = Path(td)
         audio_path = work / "audio.m4a"
         if on_progress:
             on_progress("正在下载音频并准备分段扫描…")
-        await _download_audio(meta["candidates"], audio_path)
+        meta = await _download_audio_with_refresh(target, meta, audio_path, download_deadline)
         for i, (seg_s, seg_e) in enumerate(segments):
             if time_budget_seconds is not None and (time.monotonic() - started_at) >= time_budget_seconds:
                 stopped_early = True
@@ -869,28 +1136,35 @@ async def recognize_tracklist(
                 break
             if on_progress:
                 on_progress(f"扫描分段 [{i + 1}/{len(segments)}] {seg_s:.1f}s–{seg_e:.1f}s ...")
-            scanned_segments += 1
             wav_path = work / f"seg_{i:03d}.wav"
             # 网易云指纹支持 2/3/4/6/9/12/15 秒档位；用满窗口时长比只看前 9 秒
             # 能覆盖更多主歌/副歌，也避免 12 秒窗口尾部 3 秒被白白丢掉。
             dur = min(15.0, seg_e - seg_s)
             try:
-                await asyncio.to_thread(_decode_window, audio_path, wav_path, seg_s, dur)
+                await _decode_window_cancellable(audio_path, wav_path, seg_s, dur)
                 pcm = _read_wav_8k(wav_path)
+            except Exception as exc:  # noqa: BLE001
+                failed_segments += 1
+                segment_errors.append(f"{seg_s:.0f}s 解码失败：{_short_exc(exc)}")
+                if on_progress:
+                    on_progress(f"分段 [{i + 1}/{len(segments)}] 音频解码失败：{_short_exc(exc)}")
+                continue
+            scanned_segments += 1
+            try:
                 hits = await _ncm_fingerprint_match(pcm, dur, timeout=10.0)
             except NcmRateLimitError as exc:
                 failed_segments += 1
                 rate_limited = True
-                segment_errors.append(f"{seg_s:.0f}s {_short_exc(exc)}")
+                segment_errors.append(f"{seg_s:.0f}s 指纹限流：{_short_exc(exc)}")
                 if on_progress:
                     on_progress(f"分段 [{i + 1}/{len(segments)}] 网易云指纹限流，提前结束扫描：{_short_exc(exc)}")
                 hits = []
                 break
             except Exception as exc:  # noqa: BLE001
                 failed_segments += 1
-                segment_errors.append(f"{seg_s:.0f}s {_short_exc(exc)}")
+                segment_errors.append(f"{seg_s:.0f}s 指纹失败：{_short_exc(exc)}")
                 if on_progress:
-                    on_progress(f"分段 [{i + 1}/{len(segments)}] 解码或指纹失败：{_short_exc(exc)}")
+                    on_progress(f"分段 [{i + 1}/{len(segments)}] 网易云指纹失败：{_short_exc(exc)}")
                 hits = []
             if hits:
                 hit_segments += 1
@@ -907,8 +1181,9 @@ async def recognize_tracklist(
                     }
                 )
             # 请求节奏由 _ncm_post_paced 统一控制（两次请求之间至少空闲 1 秒）。
-    if segments and scanned_segments > 0 and failed_segments >= scanned_segments:
-        raise RuntimeError("音频扫描失败：所有分段的解码或指纹都失败（" + "；".join(segment_errors[:3]) + "）")
+    if segments and not rate_limited and failed_segments >= len(segments):
+        detail = "；".join(segment_errors[:3]) or "所有分段均未能完成解码或指纹匹配"
+        raise RuntimeError("音频扫描失败：所有分段的解码或指纹都失败（" + detail + "）")
     merged: list[dict[str, Any]] = []
     for cur in entries:
         if merged:

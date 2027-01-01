@@ -58,20 +58,47 @@ _WEB_OS = {
 # 各自独立计数。这里做四件事：成功结果短期缓存、全局限速、多端点轮换、按端点记录封禁时间。
 _SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
 _SEARCH_LOCK: asyncio.Lock | None = None
+_SEARCH_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
 _SEARCH_LAST_CALL = 0.0
 _SEARCH_BLOCKED_UNTIL = 0.0
 _ENDPOINT_BLOCKED_UNTIL: dict[str, float] = {}
 _ENDPOINT_BLOCK_SECONDS = 600.0
 _LIMIT_CODES = {405, -462, 50000005}
+_SEARCH_BLOCK_HTTP_STATUSES = {403, 405, 429}
 _SEARCH_MIN_INTERVAL = 1.2
 _SEARCH_CACHE_TTL = 600.0
+_SEARCH_EMPTY_CACHE_TTL = 120.0
 
 
 def _get_search_lock() -> asyncio.Lock:
-    global _SEARCH_LOCK
-    if _SEARCH_LOCK is None:
+    """取当前事件循环对应的搜索锁（测试/重启切换事件循环时自动重建）。"""
+    global _SEARCH_LOCK, _SEARCH_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if _SEARCH_LOCK is None or _SEARCH_LOCK_LOOP is not loop:
         _SEARCH_LOCK = asyncio.Lock()
+        _SEARCH_LOCK_LOOP = loop
     return _SEARCH_LOCK
+
+
+def _get_search_cache(cache_key: tuple[str, int]) -> list[dict[str, Any]] | None:
+    """命中缓存（含空结果）时返回副本；空结果用较短 TTL，避免反复打接口。"""
+    cached = _SEARCH_CACHE.get(cache_key)
+    if not cached:
+        return None
+    ttl = _SEARCH_CACHE_TTL if cached[1] else _SEARCH_EMPTY_CACHE_TTL
+    if time.time() - cached[0] >= ttl:
+        return None
+    return [dict(item) for item in cached[1]]
+
+
+def _prune_search_cache() -> None:
+    if len(_SEARCH_CACHE) <= 300:
+        return
+    now = time.time()
+    for key, (timestamp, items) in list(_SEARCH_CACHE.items()):
+        ttl = _SEARCH_CACHE_TTL if items else _SEARCH_EMPTY_CACHE_TTL
+        if now - timestamp >= ttl:
+            _SEARCH_CACHE.pop(key, None)
 
 
 def normalize_text(text: str) -> str:
@@ -190,6 +217,7 @@ def _response_message(res: Any) -> str:
 class NetEaseClient:
     def __init__(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self._lock = asyncio.Lock()
         self.cookies: dict[str, str] = {}
         self._default_cookies = _build_web_cookie_defaults()
         self._load_cookies()
@@ -406,9 +434,9 @@ class NetEaseClient:
         if not clean_query:
             return []
         cache_key = (clean_query.lower(), int(limit))
-        cached = _SEARCH_CACHE.get(cache_key)
-        if cached and time.time() - cached[0] < _SEARCH_CACHE_TTL:
-            return [dict(item) for item in cached[1]]
+        cached = _get_search_cache(cache_key)
+        if cached is not None:
+            return cached
         if time.monotonic() < _SEARCH_BLOCKED_UNTIL:
             wait_minutes = max(1, math.ceil((_SEARCH_BLOCKED_UNTIL - time.monotonic()) / 60.0))
             raise RuntimeError(
@@ -416,35 +444,31 @@ class NetEaseClient:
             )
 
         async with _get_search_lock():
-            cached = _SEARCH_CACHE.get(cache_key)
-            if cached and time.time() - cached[0] < _SEARCH_CACHE_TTL:
-                return [dict(item) for item in cached[1]]
+            cached = _get_search_cache(cache_key)
+            if cached is not None:
+                return cached
             songs = await self._search_with_rotation(clean_query, limit)
-            if not songs:
-                return []
 
-        results: list[dict[str, Any]] = []
-        for s in songs[:limit]:
-            artist_list = s.get("ar") or s.get("artists") or []
-            artists = ", ".join(a.get("name", "") for a in artist_list if a.get("name"))
-            album = (s.get("al") or s.get("album") or {}).get("name", "")
-            results.append(
-                {
-                    "id": s.get("id"),
-                    "name": s.get("name", ""),
-                    "artists": artists,
-                    "album": album,
-                    "duration_ms": s.get("dt") or s.get("duration") or 0,
-                    "fee": s.get("fee", 0),
-                }
-            )
-        _SEARCH_CACHE[cache_key] = (time.time(), [dict(item) for item in results])
-        _SEARCH_BLOCKED_UNTIL = 0.0
-        if len(_SEARCH_CACHE) > 300:
-            cutoff = time.time() - _SEARCH_CACHE_TTL
-            for k in [key for key, (ts, _) in _SEARCH_CACHE.items() if ts < cutoff]:
-                _SEARCH_CACHE.pop(k, None)
-        return results
+            results: list[dict[str, Any]] = []
+            for s in songs[:limit]:
+                artist_list = s.get("ar") or s.get("artists") or []
+                artists = ", ".join(a.get("name", "") for a in artist_list if a.get("name"))
+                album = (s.get("al") or s.get("album") or {}).get("name", "")
+                results.append(
+                    {
+                        "id": s.get("id"),
+                        "name": s.get("name", ""),
+                        "artists": artists,
+                        "album": album,
+                        "duration_ms": s.get("dt") or s.get("duration") or 0,
+                        "fee": s.get("fee", 0),
+                    }
+                )
+            # 空结果同样缓存：接口正常但无歌时反复请求只会更快触发风控。
+            _SEARCH_CACHE[cache_key] = (time.time(), [dict(item) for item in results])
+            _SEARCH_BLOCKED_UNTIL = 0.0
+            _prune_search_cache()
+            return results
 
     def _search_endpoints(self, query: str, limit: int) -> list[tuple[str, Any]]:
         """网易云搜索端点（web 加密 / 明文老接口 / eapi）。限流按端点独立计数，轮换使用可延长可用时间。"""
@@ -493,11 +517,43 @@ class NetEaseClient:
             _SEARCH_LAST_CALL = time.monotonic()
             try:
                 body = await call()
+            except httpx.HTTPStatusError as exc:
+                # 搜索端点限流通常直接返回 HTTP 429/405（raise_for_status 在解析 JSON
+                # 之前就抛错），必须从响应体里识别并标记该端点，否则下次会立刻再打。
+                status = exc.response.status_code
+                body: Any = None
+                try:
+                    body = exc.response.json()
+                except Exception:
+                    body = None
+                code = _response_code(body)
+                msg = ""
+                if isinstance(body, dict):
+                    msg = str(body.get("message") or body.get("msg") or "")
+                else:
+                    try:
+                        msg = str(exc.response.text or "")[:120]
+                    except Exception:
+                        msg = ""
+                if status in _SEARCH_BLOCK_HTTP_STATUSES or code in _LIMIT_CODES or "频繁" in msg:
+                    _ENDPOINT_BLOCKED_UNTIL[name] = time.monotonic() + _ENDPOINT_BLOCK_SECONDS
+                    last_error = RuntimeError(
+                        f"网易云搜索被限流（{name}: HTTP {status} {msg or code}），已切换其他接口"
+                    )
+                    continue
+                last_error = RuntimeError(
+                    f"网易云搜索接口 {name} HTTP {status} 请求失败：{msg or code or status}"
+                )
+                continue
             except Exception as exc:
                 last_error = RuntimeError(f"网易云搜索接口 {name} 请求失败：{exc}")
                 continue
+            if not isinstance(body, dict):
+                last_error = RuntimeError(f"网易云搜索接口 {name} 返回了无法识别的响应")
+                continue
             code = _response_code(body)
-            songs = (body.get("result") or {}).get("songs") or []
+            result = body.get("result")
+            songs = (result.get("songs") or []) if isinstance(result, dict) else []
             if songs:
                 return songs
             msg = str(body.get("message") or body.get("msg") or "")
@@ -659,6 +715,18 @@ class NetEaseClient:
         cover_bytes: bytes | None = None,
         cover_content_type: str = "",
     ) -> dict[str, Any]:
+        async with self._lock:
+            return await self._create_playlist_locked(
+                name, track_ids, cover_bytes, cover_content_type
+            )
+
+    async def _create_playlist_locked(
+        self,
+        name: str,
+        track_ids: list[int],
+        cover_bytes: bytes | None = None,
+        cover_content_type: str = "",
+    ) -> dict[str, Any]:
         clean_name = sanitize_playlist_name(name)
         create_res = await self.weapi_post(
             "/weapi/playlist/create",
@@ -766,6 +834,12 @@ class NetEaseClient:
 
     async def add_tracks_to_playlist(self, playlist_id: int | str, track_ids: list[int]) -> dict[str, Any]:
         """把曲目添加到已经存在的歌单（保持传入顺序）。"""
+        async with self._lock:
+            return await self._add_tracks_to_playlist_locked(playlist_id, track_ids)
+
+    async def _add_tracks_to_playlist_locked(
+        self, playlist_id: int | str, track_ids: list[int]
+    ) -> dict[str, Any]:
         status = await self.get_login_status()
         if not status.get("logged_in"):
             raise RuntimeError("请先扫码或填写 Cookie 登录网易云音乐")

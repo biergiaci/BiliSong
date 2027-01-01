@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import os
 import random
+import re
 import string
 import time
 import urllib.parse
@@ -53,6 +55,8 @@ _PLAYLIST_META_KEYS = (
     "list_create_userid", "create_userid", "pic", "imgurl", "img_url",
 )
 _HASH_KEYS = ("hash", "filehash", "file_hash")
+SEARCH_PAGE_SIZE = 20
+_SEARCH_HIGHLIGHT_RE = re.compile(r"</?em(?:\s[^>]*)?>", re.IGNORECASE)
 
 
 class KugouError(RuntimeError):
@@ -179,6 +183,88 @@ def _gateway_failure(answer: Any) -> str:
     if code_failed:
         return f"错误码 {error_code}：{message}"
     return f"status={status}：{message}"
+
+
+def _search_text(value: Any) -> str:
+    """清理搜索高亮标签并还原 HTML 实体（如 &amp;），避免污染歌名/歌手名。"""
+    text = _SEARCH_HIGHLIGHT_RE.sub("", str(value or ""))
+    return html.unescape(text).strip()
+
+
+def _search_failure(answer: Any) -> str:
+    """识别网页/移动搜索接口的业务失败响应。"""
+    if not isinstance(answer, dict):
+        return "响应不是 JSON 对象"
+    failure = _gateway_failure(answer)
+    if failure:
+        return failure
+    errcode = answer.get("errcode")
+    if errcode not in (None, "", 0, "0", "False", "false"):
+        message = (
+            answer.get("errmsg")
+            or answer.get("error")
+            or answer.get("msg")
+            or "请求失败"
+        )
+        return f"错误码 {errcode}：{message}"
+    return ""
+
+
+def _parse_search_tracks(answer: Any, *, mobile: bool = False) -> list[dict[str, Any]]:
+    """解析 song_search_v2 / api/v3/search/song 的歌曲条目为统一候选结构。"""
+    if not isinstance(answer, dict):
+        return []
+    data = answer.get("data")
+    if not isinstance(data, dict):
+        return []
+    items = data.get("info" if mobile else "lists")
+    if not isinstance(items, list):
+        return []
+
+    results: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if mobile:
+            file_hash = _search_text(item.get("hash")).lower()
+            name = _search_text(item.get("songname"))
+            artists = _search_text(item.get("singername"))
+            album = _search_text(item.get("album_name"))
+            album_id = _search_text(item.get("album_id"))
+            audio_id = str(item.get("audio_id") or "")
+            mix_song_id = str(item.get("album_audio_id") or audio_id or "")
+            duration = item.get("duration") or 0
+            file_size = _to_int(item.get("filesize"))
+            bitrate = _to_int(item.get("bitrate"))
+        else:
+            file_hash = _search_text(item.get("FileHash")).lower()
+            name = _search_text(item.get("SongName"))
+            artists = _search_text(item.get("SingerName"))
+            album = _search_text(item.get("AlbumName"))
+            album_id = _search_text(item.get("AlbumID"))
+            audio_id = str(item.get("Audioid") or item.get("AudioId") or "")
+            mix_song_id = str(item.get("MixSongID") or item.get("AlbumAudioID") or "")
+            duration = item.get("Duration") or 0
+            file_size = _to_int(item.get("FileSize"))
+            bitrate = _to_int(item.get("Bitrate"))
+        if not file_hash:
+            continue
+        results.append({
+            "id": file_hash,
+            "name": name,
+            "artists": artists,
+            "album": album,
+            "hash": file_hash,
+            "album_id": album_id,
+            "mix_song_id": mix_song_id,
+            "album_audio_id": mix_song_id,
+            "audio_id": audio_id,
+            "duration": duration,
+            "timelen": _track_timelen({"duration": duration}),
+            "file_size": file_size,
+            "bitrate": bitrate,
+        })
+    return results
 
 
 def _lower_map(node: dict[str, Any]) -> dict[str, Any]:
@@ -450,48 +536,77 @@ class KugouClient:
         return {"status": "waiting", "message": "请使用酷狗概念版 App 扫码登录"}
 
     def _search(self, keyword: str, limit: int = 5) -> list[dict[str, Any]]:
+        keyword = " ".join(str(keyword or "").split())
+        if not keyword:
+            return []
+        limit = max(_to_int(limit, 5), 1)
+        # 搜索排序可能把原唱/正式版排在高热度翻唱之后；至少抓取一页完整候选，
+        # 再由调用方按 limit 截断或交给匹配层排序，避免只拿前几条造成漏召回。
+        page_size = max(limit, SEARCH_PAGE_SIZE)
         params = urllib.parse.urlencode({
             "keyword": keyword,
             "platform": "WebFilter",
             "format": "json",
             "page": "1",
-            "pagesize": str(max(limit, 1)),
+            "pagesize": str(page_size),
         })
-        url = f"http://songsearch.kugou.com/song_search_v2?{params}"
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Linux; Android 10; SM-G981B) AppleWebKit/537.36",
+        url = f"https://songsearch.kugou.com/song_search_v2?{params}"
+        headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 10; SM-G981B) AppleWebKit/537.36"}
+        errors: list[str] = []
+        web_ok = False
+        try:
+            answer = self._fetch_search_answer(url, headers)
+            failure = _search_failure(answer)
+            if failure:
+                raise KugouError(failure)
+            results = _parse_search_tracks(answer)
+            web_ok = True
+        except Exception as exc:
+            results = []
+            errors.append(f"网页搜索接口：{exc}")
+        if results:
+            return results[:limit]
+
+        # 旧网页接口偶发限流/返回空列表，或响应 status/error_code 异常。
+        # 移动搜索接口是独立的匿名只读接口，仅在主接口失败或无结果时兜底。
+        mobile_params = urllib.parse.urlencode({
+            "format": "json",
+            "keyword": keyword,
+            "page": "1",
+            "pagesize": str(page_size),
+            "showtype": "1",
         })
+        mobile_url = f"https://mobiles.kugou.com/api/v3/search/song?{mobile_params}"
+        try:
+            answer = self._fetch_search_answer(mobile_url, headers)
+            failure = _search_failure(answer)
+            if failure:
+                raise KugouError(failure)
+            results = _parse_search_tracks(answer, mobile=True)
+        except Exception as exc:
+            results = []
+            errors.append(f"移动搜索接口：{exc}")
+        if results:
+            return results[:limit]
+        if web_ok:
+            # 主接口正常返回且确实没有结果：无需把兜底接口的偶发异常上报为搜索失败。
+            return []
+        raise KugouError("酷狗搜索失败：" + "；".join(errors))
+
+    def _fetch_search_answer(self, url: str, headers: dict[str, str]) -> dict[str, Any]:
+        req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                answer = json.loads(resp.read().decode("utf-8", "replace"))
+                raw = resp.read()
         except Exception as exc:
-            raise KugouError(f"酷狗搜索失败：{exc}") from exc
-
-        def clean(value: Any) -> str:
-            return str(value or "").replace("<em>", "").replace("</em>", "").strip()
-
-        results: list[dict[str, Any]] = []
-        for item in (answer.get("data") or {}).get("lists") or []:
-            file_hash = clean(item.get("FileHash")).lower()
-            if not file_hash:
-                continue
-            mix_song_id = str(item.get("MixSongID") or item.get("AlbumAudioID") or "")
-            results.append({
-                "id": file_hash,
-                "name": clean(item.get("SongName")),
-                "artists": clean(item.get("SingerName")),
-                "album": clean(item.get("AlbumName")),
-                "hash": file_hash,
-                "album_id": clean(item.get("AlbumID")),
-                "mix_song_id": mix_song_id,
-                "album_audio_id": mix_song_id,
-                "audio_id": str(item.get("Audioid") or item.get("AudioId") or ""),
-                "duration": item.get("Duration") or 0,
-                "timelen": _to_int(item.get("Duration")) * 1000,
-                "file_size": _to_int(item.get("FileSize")),
-                "bitrate": _to_int(item.get("Bitrate")),
-            })
-        return results[:limit]
+            raise KugouError(f"请求失败：{exc}") from exc
+        try:
+            answer = json.loads(raw.decode("utf-8", "replace"))
+        except Exception as exc:
+            raise KugouError("返回内容不是合法 JSON") from exc
+        if not isinstance(answer, dict):
+            raise KugouError("响应不是 JSON 对象")
+        return answer
 
     async def search_song(self, keyword: str, limit: int = 5) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._search, keyword, limit)
@@ -749,11 +864,19 @@ class KugouClient:
                 })
                 continue
             query = f"{name} {artists.split('/')[0].strip()}".strip()
-            try:
-                results = await asyncio.to_thread(self._search, query, 5)
-            except KugouError:
-                results = []
-            picked = self._pick_result(track, results)
+            # 与在线搜索保持一致的候选池；带歌手词无命中时退回纯歌名再试一次。
+            search_queries = [query]
+            if name not in search_queries:
+                search_queries.append(name)
+            picked = None
+            for search_query in search_queries:
+                try:
+                    results = await asyncio.to_thread(self._search, search_query, SEARCH_PAGE_SIZE)
+                except KugouError:
+                    results = []
+                picked = self._pick_result(track, results)
+                if picked:
+                    break
             if picked:
                 matched.append(picked)
             else:
