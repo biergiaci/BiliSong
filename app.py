@@ -59,7 +59,7 @@ from backend.recognizer import (
 )
 
 APP_NAME = "B站听歌收藏助手"
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 MOBILE_KEY_FILE = DATA_DIR / "mobile_access.txt"
 MOBILE_COOKIE_NAME = "bilisong_key"
 MOBILE_HEADER_NAME = "X-BiliSong-Key"
@@ -247,6 +247,9 @@ PLATFORM_SHORT_NAMES = {
     "kugou": "酷狗",
 }
 SEARCH_TIMEOUT_SECONDS = 15.0
+# 严格匹配只在歌名与歌手都有较强吻合时才提前停止备选词重试；
+# 同名翻唱/只有部分合作歌手命中的弱严格候选不应挡住后面更准确的搜索词。
+STRONG_MATCH_SCORE = 3.7
 # 搜索时每平台先取更大的候选池，排序过滤后再截断到需要的条数（网易云/酷狗一次可返回 20 条）。
 SEARCH_POOL_LIMIT = 20
 # 4 小时长视频自适应音频扫描（最重 full 约 166 段）实测/预算见 backend/recognizer.py：
@@ -527,12 +530,12 @@ async def search_all_platforms(
         # 网易云/酷狗仍用 20 条池，避免无谓放大请求和节流压力。
         pool_limit = max(int(limit), 50 if platform == "qq" else SEARCH_POOL_LIMIT)
         relaxed_pool: list[dict[str, Any]] = []
+        strict_by_key: dict[str, tuple[float, dict[str, Any]]] = {}
+        # 没有目标歌手参与打分时，歌名精确匹配最高只有 3.25（歌手项给中性 0.5），
+        # 因此纯歌名搜索的提前停止线单独设为 3.2，避免每次精确命中都白跑后续备选词。
+        strong_threshold = STRONG_MATCH_SCORE if not is_placeholder_artist(artist) else 3.2
         queries = build_search_queries(title, artist, query)
-        if strict:
-            # 换了歌名/歌手匹配后，第一轮候选池（20 条）基本够用；最多再试一个词就回退放宽，
-            # 避免多个搜索词串联耗尽平台搜索超时预算（网易云相邻请求还要节流）。
-            queries = queries[:2]
-        elif not expand_queries:
+        if not strict and not expand_queries:
             # 非严格模式（音频结果多轮 query 兜底）：调用方已经在外面逐个 query 重试，
             # 这里只搜传进来的这一个词，避免内外两层循环叠加出大量重复请求。
             queries = queries[:1]
@@ -554,8 +557,17 @@ async def search_all_platforms(
                 if strict_group:
                     for candidate in strict_group:
                         candidate["searched_query"] = attempted_query
-                    return strict_group
-                # 这组结果没有歌名/歌手都吻合的候选：先留作放宽回退，再试下一个搜索词。
+                        key = candidate["key"]
+                        score = candidate_relevance(candidate, title, artist) or 0.0
+                        previous = strict_by_key.get(key)
+                        if previous is None or score > previous[0]:
+                            strict_by_key[key] = (score, candidate)
+                    # 高置信命中（歌名和完整歌手都吻合）直接返回，避免无谓增加平台请求和限流压力。
+                    # 只有弱严格候选（同名翻唱/部分歌手吻合）才继续尝试后续搜索词，最终仍保留最好的弱候选。
+                    if max(score for score, _ in strict_by_key.values()) >= strong_threshold:
+                        candidates = [candidate for _, candidate in strict_by_key.values()]
+                        return rank_candidates(candidates, title, artist)[:limit]
+                # 这组结果没有强吻合的候选：留作放宽回退或弱严格备选，再试下一个搜索词。
                 for candidate in group:
                     candidate.setdefault("searched_query", attempted_query)
                 relaxed_pool.extend(group)
@@ -564,6 +576,11 @@ async def search_all_platforms(
             for candidate in group:
                 candidate["searched_query"] = attempted_query
             return group
+        if strict and strict_by_key:
+            # 所有搜索词都只有弱严格候选：仍按相关度排序返回（不标成放宽匹配），
+            # 不能因为后面的词无结果就把第一轮已经找到的同名版本丢掉。
+            candidates = [candidate for _, candidate in strict_by_key.values()]
+            return rank_candidates(candidates, title, artist)[:limit]
         if strict and relaxed_pool:
             # 所有搜索词都没有严格吻合的候选：放宽到同名/近似歌名（歌手对不上也保留并排在后面），
             # 避免“曲库里有这首歌但整平台候选为空”。
@@ -768,7 +785,7 @@ async def build_text_results(
                 and title.strip().lower() != artist.strip().lower()
             ):
                 best_score, best_count = orientation_score(cleaned, title, artist)
-                if best_score < 3.7:
+                if best_score < STRONG_MATCH_SCORE:
                     swapped_title, swapped_artist = artist, title
                     swapped_cleaned, swapped_details, swapped_errors = await search_orientation(
                         swapped_title, swapped_artist
@@ -1230,9 +1247,42 @@ async def build_audio_single_results(
                 }, "netease")
                 if all(x["key"] != candidate["key"] for x in exact_audio):
                     exact_audio.append(candidate)
-    if exact_audio:
-        exact_keys = {c["key"] for c in exact_audio}
-        cands = exact_audio + [c for c in cands if c["key"] not in exact_keys]
+    exact_keys = {c["key"] for c in exact_audio}
+    remaining_cands = [c for c in cands if c["key"] not in exact_keys]
+
+    def audio_match_target() -> tuple[str, str]:
+        """取最可信的识曲目标，用于把跨平台候选按歌名/歌手相关度排序。"""
+        fallback_title = ""
+        winner_info = report.get("winner")
+        if isinstance(winner_info, dict):
+            w_title = str(winner_info.get("candidate_title") or "").strip()
+            w_artist = str(winner_info.get("candidate_artist") or "").strip()
+            if w_title and not is_placeholder_artist(w_artist):
+                return w_title, w_artist
+            fallback_title = w_title
+        for fp in report.get("fingerprint_candidates") or []:
+            if not isinstance(fp, dict) or fp.get("source") != "ncm":
+                continue
+            f_title = str(fp.get("title") or "").strip()
+            f_artist = str(fp.get("artist") or "").strip()
+            if f_title and not is_placeholder_artist(f_artist):
+                return f_title, f_artist
+            if f_title and not fallback_title:
+                fallback_title = f_title
+        return fallback_title, ""
+
+    target_title, target_artist = audio_match_target()
+    if target_title:
+        # 识曲结果可能来自多个线索词；平台返回顺序不等于相关度，若不排序，
+        # 第一个同名翻唱就可能成为默认候选。稳定排序只调整顺序，不丢弃任何平台候选。
+        def _audio_candidate_rank(candidate: dict[str, Any]) -> float:
+            value = candidate_relevance(
+                candidate, target_title, target_artist, relaxed=True
+            )
+            return value if value is not None else -1.0
+
+        remaining_cands.sort(key=_audio_candidate_rank, reverse=True)
+    cands = exact_audio + remaining_cands
     found_platforms = {c.get("platform") for c in cands}
     platform_errors = {p: e for p, e in platform_errors.items() if p not in found_platforms}
     warnings = platform_warning(platform_errors, platforms)
